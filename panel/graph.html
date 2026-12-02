@@ -2277,7 +2277,8 @@ const store = {
 
 const state = {
   repo: null,
-  pinned: IN_TAB ? null : store.get('pinnedRepo', null), // null = follow the focused Orca workspace
+  workspaceRepoScope: null,
+  pinned: IN_TAB ? null : store.get('pinnedRepo', null), // a previous explicit sidebar choice
   workspaces: [],
   servers: [], // SSH hosts searched for projects (from Orca, or added here)
   serverRepos: [], // the projects found on them, by locator
@@ -2830,6 +2831,18 @@ function renderFolderBar() {
 }
 
 async function resolveRepo() {
+  if (state.followedWorkspace && !state.workspaceRepoScope) return
+  if (state.workspaceRepoScope) {
+    const scope = state.workspaceRepoScope
+    const selected = await request('workspace.repos.select', { ticket: scope.ticket, relative: scope.relative }).catch(() => null)
+    if (state.workspaceRepoScope !== scope) return
+    if (!selected || selected.repo !== state.repo || selected.workspaceId !== scope.workspaceId) {
+      state.pinned = null
+      setRepo(null)
+      toast(t('Workspace selection expired. Scan the focused workspace again.'), 'error')
+    }
+    return
+  }
   if (IN_TAB && !docRepo) {
     // The tab's file names the repository it was opened from: a fallback when focus is unknown.
     try {
@@ -2840,7 +2853,7 @@ async function resolveRepo() {
   let res = { focused: null, workspaces: state.workspaces }
   // A tab whose file names its project (or that the person pointed elsewhere) has nothing to look up:
   // asking Orca which workspace is focused costs a process launch, so only follow focus otherwise.
-  if (!(IN_TAB && (state.pinned || docRepo))) {
+  if (!state.pinned && !(IN_TAB && docRepo)) {
     try {
       res = await request('repo.resolve', {})
     } catch (e) {
@@ -2848,10 +2861,9 @@ async function resolveRepo() {
     }
     state.workspaces = res.workspaces || []
   }
-  // A Git Control tab belongs to one project (its file lives there), so it shows that project.
-  // The sidebar panel follows whatever is focused.
+  // An explicitly refreshed unpinned panel may resolve focus; graph tabs retain their file target.
   let target = state.pinned || (IN_TAB ? docRepo || res.focused : res.focused)
-  // a folder that is not a repository but holds some (ABC with A, B, C): show the one used there last
+  // An explicit workspace read may restore its remembered nested selection.
   state.folder = null
   if (target) {
     const inside = await folderInside(target)
@@ -2871,11 +2883,21 @@ async function resolveRepo() {
 }
 
 /** Point the view at another repository, showing its last snapshot right away when there is one. */
-function setRepo(p) {
+function setRepo(p, workspaceScope = null) {
+  const differentScope = state.workspaceRepoScope?.workspaceId !== workspaceScope?.workspaceId
+  if (p !== state.repo || differentScope) { disarmPanelReturn(); stopProjectReviewAutomation(); stopCiSummary(); stopScopedPipelines(); stopOverviewReads(null, true); scopedPipesSnapshot = null; state.ci = null; state.ciSummary = null; rowCache?.clear() }
+  if (differentScope) {
+    state.reviews = null
+    state.projectReviews = null
+    state.rvMore = null
+    state.rvSel?.clear()
+    viewRestore = null
+  }
   // switching projects: the whole page shows a loading skeleton until the new repository answers
   // (its remembered tab, scroll and open commit still come back once it does)
-  const switching = !!state.repo && !!p && p !== state.repo
-  if (p !== state.repo) rowCache?.clear()
+  const switching = !!state.repo && !!p && (p !== state.repo || differentScope)
+  state.followedWorkspace = null
+  state.workspaceRepoScope = workspaceScope
   state.repo = p
   state.loadingRepo = switching
   state.status = null
@@ -2883,7 +2905,7 @@ function setRepo(p) {
   resetHistory()
   state.history.open = null
   clearSheets()
-  if (p) store.set('lastRepo', p)
+  if (p && !workspaceScope) store.set('lastRepo', p)
   // come back where this repository was left: its tab, scroll position and open commit
   if (p) {
     const m = viewMem.get()
@@ -2892,7 +2914,7 @@ function setRepo(p) {
     viewRestore = m.scroll || m.open ? { ...m } : null
   }
   if (switching) return showLoadingSkeleton()
-  const s = p && snap.load(p)
+  const s = p && !workspaceScope && snap.load(p)
   if (s) {
     state.status = s.status
     state.refs = s.refs
@@ -2905,8 +2927,9 @@ function setRepo(p) {
 
 /** What each repository's view looked like when it was left (tab, scroll, open commit). */
 let viewRestore = null
+const scopedRepoKey = (repo) => state.workspaceRepoScope ? JSON.stringify([state.workspaceRepoScope.workspaceId, repo]) : String(repo || '').replace(/\\/g, '/').toLowerCase()
 const viewMem = {
-  key: () => 'view.' + String(state.repo || '').replace(/\\/g, '/').toLowerCase(),
+  key: () => 'view.' + scopedRepoKey(state.repo),
   get() {
     const v = state.repo ? store.get(viewMem.key(), null) : null
     return v && typeof v === 'object' ? v : {}
@@ -2982,15 +3005,14 @@ function repoGroups(ws) {
 }
 async function repoMenu(anchor) {
   if (!state.workspaces.length) state.workspaces = (await request('repo.resolve', {}).catch(() => null))?.workspaces || []
-  // projects found on servers: the menu opens at once; the first time they are asked for, it is drawn
-  // again (still open, same place) when they arrive. Later they are refreshed behind it.
+  // The picker can display cached server projects, but discovery is a separate action.
   if (!state.serversAt) {
     if (!repoMenu.loading)
       repoMenu.loading = loadServerRepos().finally(() => {
         repoMenu.loading = null
         if (repoMenu.open?.isConnected && state.serverRepos.length) repoMenu.open = repoMenu.draw(anchor)
       })
-  } else if (Date.now() - state.serversAt > 60_000) loadServerRepos()
+  }
   repoMenu.open = repoMenu.draw(anchor)
 }
 repoMenu.draw = (anchor) => {
@@ -3007,13 +3029,15 @@ repoMenu.draw = (anchor) => {
         ]
       : []),
     { label: t('Repo Overview'), icon: 'grid', onClick: () => reposOverview() },
+    { label: t('Find repositories in focused workspace'), icon: 'folder', onClick: chooseWorkspaceRepository },
     '-',
     { header: t('Repository') },
     {
-      label: t('Follow focused workspace'),
+      label: t('Use focused workspace now'),
       icon: state.pinned ? null : 'check',
       onClick: async () => {
         state.pinned = null
+        if (state.workspaceRepoScope) setRepo(null)
         store.set('pinnedRepo', null)
         await resolveRepo()
         refreshAll()
@@ -3321,8 +3345,70 @@ function reposOverview() {
   store.set('lastTabBeforeRepos', state.tab || 'history')
   setTab('repos')
 }
-// kept between visits: the tab draws at once from the last answer and refreshes behind it
-const rovState = { data: null, at: 0, loading: null, busy: new Map(), filter: '', text: '', sel: new Set(), errors: new Map() }
+// Kept between visits; the legacy overview is refreshed only by explicit actions.
+const rovState = { data: null, at: 0, loading: null, ciLoading: false, busy: new Map(), filter: '', text: '', sel: new Set(), errors: new Map() }
+const overviewReads = new Map()
+function stopOverviewReads(onlyRoute, discardSnapshot = false) {
+  for (const [route, reader] of overviewReads) {
+    if (onlyRoute && route !== onlyRoute) continue
+    reader.generation++
+    reader.cancel?.()
+    reader.cancel = null
+    if (reader.session) request(`${route}.autoStop`, reader.session).catch(() => {})
+    reader.session = null
+    if (discardSnapshot) overviewReads.delete(route)
+  }
+}
+async function refreshOverviewRead(route) {
+  const { repo, workspaceRepoScope: scope, status } = state
+  const ci = route === 'overviewCi', metadata = route === 'overviewStatus'
+  const branch = status?.branch, oid = status?.oid
+  const currentRow = () => repo && state.repo === repo && state.workspaceRepoScope === scope && state.status?.branch === branch &&
+    (!ci || (oid && state.status?.oid === oid)) && panelReturnArmedRepo === repo && state.tab === 'repos' && isShown() && document.hasFocus()
+  if (!currentRow()) return
+  stopOverviewReads(route)
+  if (!overviewReads.has(route)) overviewReads.set(route, { generation: 0 })
+  const reader = overviewReads.get(route)
+  const owner = reader.generation
+  const active = () => owner === reader.generation && currentRow()
+  try {
+    const { automation, ...data } = await request(`${route}.refresh`, { repo, panel: panelReturnScope, ...(ci && { oid }) }, ci ? 120000 : 90000)
+    const session = automation && { repo, panel: panelReturnScope, ticket: automation.ticket }
+    const publish = (next) => {
+      if (!next?.checkedAt || (metadata ? (!Array.isArray(next.markers) || !(next.branch || next.detached)) :
+        ci ? (next.sha !== oid || next.url !== data.url) : next.repoPath !== data.repoPath)) return false
+      reader.snapshot = { repo, scope, branch, oid, data: next }
+      renderView({ force: true })
+      return true
+    }
+    if (!active() || !publish(data)) {
+      if (session) request(`${route}.autoStop`, session).catch(() => {})
+      return
+    }
+    if (!session) return
+    reader.session = session
+    reader.cancel = scheduleScopedReads(route, session, automation.delayMs,
+      () => reader.session === session && active(), publish, () => stopOverviewReads(route))
+  } catch (error) { if (active()) toast(error.message, 'error') }
+}
+function overviewReadRow(route) {
+  const repo = state.repo, ci = route === 'overviewCi', metadata = route === 'overviewStatus'
+  const cached = overviewReads.get(route)?.snapshot
+  const snapshot = cached?.repo === repo && cached?.scope === state.workspaceRepoScope && cached?.branch === state.status?.branch &&
+    (!ci || cached?.oid === state.status?.oid) ? cached?.data : null
+  const label = metadata ? t('Selected repository · Overview Git metadata') : ci ? t('Selected repository · Overview CI') : t('Selected repository · Overview PR')
+  let value
+  if (snapshot) value = metadata ? `${snapshot.branch || snapshot.detached} · ${snapshot.markers.join(', ') || t('No known operation markers')}` : ci ? `${snapshot.sha.slice(0, 8)} · ${({ passed: t('CI passed'), failed: t('CI failed'), running: t('CI running'), canceled: t('CI canceled') })[snapshot.state] || t('No CI results')}`
+    : `${snapshot.repoPath} · ${t('Open PRs in the latest snapshot')}: ${snapshot.items.filter((item) => item.state === 'open').length}`
+  const admitted = !!repo && panelReturnArmedRepo === repo && (!ci || !!state.status?.oid)
+  return h('div', { class: 'rov-health rov-mr' },
+    h('div', { class: 'rov-health-head' }, h('span', { class: 'rov-tile-label' }, label),
+      h('button', { class: 'btn sm', disabled: !admitted, onClick: () => refreshOverviewRead(route) }, metadata ? t('Refresh scoped Overview Git metadata') : ci ? t('Refresh scoped Overview CI') : t('Refresh scoped Overview PR'))),
+    h('p', { class: 'dim' }, repo || t('No selected repository')),
+    metadata && h('p', { class: 'dim' }, t('Metadata only: HEAD and known operation markers. Working tree, conflicts and ahead/behind were not checked.')),
+    snapshot ? h('p', { class: 'dim', title: new Date(snapshot.checkedAt).toISOString() }, `${value} · ${new Date(snapshot.checkedAt).toLocaleTimeString()}`)
+      : h('p', { class: 'dim' }, admitted ? t('No scoped snapshot yet') : t('Refresh Git for this workspace and repository first.')))
+}
 async function viewRepos() {
   const root = h('div', { class: 'view rov-page' })
   const body = h('div', { class: 'rov' })
@@ -3332,8 +3418,13 @@ async function viewRepos() {
   let text = rovState.text
   const refreshBtn = h('button', { class: 'btn sm rov-refresh', title: t('Read every repository again'), onClick: () => load() }, rovState.loading ? h('span', { class: 'spinner sm' }) : icon('refresh', 12), t('Refresh'))
   root.append(
-    h('div', { class: 'rov-top' }, h('div', { class: 'rov-heading' }, h('h2', null, t('Repo Overview')), h('span', { class: 'dim' }, t('Every repository at once'))), h('span', { class: 'grow' }), refreshBtn),
-    body
+    h('div', { class: 'rov-top' }, h('div', { class: 'rov-heading' }, h('h2', null, t('Repo Overview')), h('span', { class: 'dim' }, t('Every repository at once'))), h('span', { class: 'grow' }),
+      h('button', { class: 'btn sm rov-ci-refresh', disabled: !data || rovState.ciLoading, onClick: async (e) => {
+        const button = e.currentTarget
+        button.disabled = true
+        try { await loadCi() } finally { button.disabled = false }
+      } }, icon('refresh', 12), t('Refresh CI')), refreshBtn),
+    overviewReadRow('overviewPr'), overviewReadRow('overviewCi'), overviewReadRow('overviewStatus'), body
   )
   // what a command acts on: the ticked repos, or every one shown when none is ticked
   const targets = () => {
@@ -3361,26 +3452,31 @@ async function viewRepos() {
         rovState.loading = null
       }
       if (state.tab === 'repos') renderView({ force: true }) // draws the fresh answer
-      loadCi()
     })()
     return rovState.loading
   }
-  // CI comes after the rows (it asks GitHub / GitLab), 3 at a time
+  // Only the Overview CI button dispatches these queries, three at a time.
   async function loadCi() {
-    const todo = (rovState.data?.repos || []).filter((r) => !r.error && r.branch) // the latest answer, not this page's copy
+    if (rovState.ciLoading) return
+    rovState.ciLoading = true
+    const snapshot = rovState.data
+    const todo = (snapshot?.repos || []).filter((r) => !r.error && r.branch)
     let i = 0
-    await Promise.all(
+    try { await Promise.all(
       [0, 1, 2].map(async () => {
-        while (i < todo.length && state.tab === 'repos') {
+        while (i < todo.length && state.tab === 'repos' && rovState.data === snapshot) {
           const r = todo[i++]
           const c = await request('git', { op: 'ciStatus', repo: r.path, args: {} }, 40000).catch(() => null)
+          if (rovState.data !== snapshot || state.tab !== 'repos') return
           r.ci = c?.state || null
           r.ciUrl = c?.url || null
           paintRow(r)
         }
       })
-    )
-    if (state.tab === 'repos') document.querySelector('.rov-page')?.dispatchEvent(new Event('rov-summary'))
+    ) } finally {
+      rovState.ciLoading = false
+      if (state.tab === 'repos') await renderView({ force: true })
+    }
   }
   async function refreshOne(r) {
     const fresh = await request('repos.overview', {}, 120000).catch(() => null)
@@ -3388,31 +3484,30 @@ async function viewRepos() {
     if (n) Object.assign(r, n, { ci: r.ci, ciUrl: r.ciUrl })
   }
 
-  // open merge / pull requests across every repo, from the Review & MR list (no extra requests)
+  // Open merge / pull requests from the last explicitly loaded Review & MR list.
   function mrCard() {
-    const d = state.reviews
+    const d = state.projectReviews?.repo === state.repo ? state.projectReviews : null
     if (!d) {
-      loadReviews().then(() => state.tab === 'repos' && document.querySelector('.rov-page')?.dispatchEvent(new Event('rov-summary')), () => {})
-      return h('div', { class: 'rov-health rov-mr' }, h('div', { class: 'rov-health-head' }, h('span', { class: 'rov-tile-label' }, t('Merge requests')), h('span', { class: 'dim' }, h('span', { class: 'spinner sm' }), ' ', t('loading'))))
+      return h('div', { class: 'rov-health rov-mr' }, h('div', { class: 'rov-health-head' }, h('span', { class: 'rov-tile-label' }, t('Selected project PR / MR')), refreshMrButton()))
     }
     const open = (d.items || []).filter(isOpenMr)
-    const go = (filter) => () => ((state.reviewFilter = filter), store.set('reviewsAllRepos', true), setTab('reviews'))
-    // each kind its own colour (a dot, the count and the frame), dimmed when there are none
-    const row = (label, n, tone, title) => h('button', { class: `rov-mr-i t-${tone} ${n ? '' : 'zero'}`, title, onClick: go('todo') }, h('span', { class: 'rov-mr-dot' }), h('b', null, String(n)), h('span', null, label))
+    const go = () => { state.reviewFilter = 'todo'; state.reviews = d; state.rvSel?.clear(); state.rvQ = null; setTab('reviews') }
     return h(
       'div',
       { class: 'rov-health rov-mr' },
-      h('div', { class: 'rov-health-head' }, h('span', { class: 'rov-tile-label' }, t('Merge requests')), h('button', { class: 'linkish', onClick: go('todo') }, t('{n} for you →', { n: open.filter((it) => forMe(it) || isMine(it)).length }))),
-      h(
-        'div',
-        { class: 'rov-mr-grid' },
-        row(t('to review'), open.filter(needsMe).length, 'review', t('Waiting for your approval')),
-        row(t('opened by you'), open.filter(isMine).length, 'mine', t('Your open merge requests')),
-        row(t('approved, not merged'), open.filter((it) => it.myApproved && !isMine(it)).length, 'approved', t('You approved them; waiting to be merged')),
-        row(t('pipeline running'), open.filter(ciBusy).length, 'running', t('Their pipeline is still running')),
-        row(t('with conflicts'), open.filter((it) => it.conflicts).length, 'conflict', t('Need their conflicts resolved'))
-      )
+      h('div', { class: 'rov-health-head' }, h('span', { class: 'rov-tile-label' }, t('Selected project PR / MR')), refreshMrButton()),
+      h('div', { class: 'rov-mr-grid' }, h('button', { class: 'linkish', onClick: go }, `${d.repoPath} · ${t('{n} open', { n: open.length })}`))
     )
+  }
+  function refreshMrButton() {
+    return h('button', { class: 'btn sm', onClick: async (e) => {
+      const button = e.currentTarget
+      button.disabled = true
+      try {
+        await loadReviews(true, true)
+        if (state.tab === 'repos') document.querySelector('.rov-page')?.dispatchEvent(new Event('rov-summary'))
+      } catch (err) { toast(err.message, 'error') } finally { button.disabled = false }
+    } }, icon('refresh', 12), t('Refresh project PR / MR'))
   }
   // selected repos: what can be done to all of them at once
   const selBarEl = h('div', { class: 'rov-selbar' })
@@ -3822,7 +3917,7 @@ async function viewRepos() {
   }
   /** Open that repo in Git Control, on a tab (its merge requests, pipelines…) when asked. */
   function openRepo(r, tab) {
-    if (tab === 'reviews') store.set('reviewsAllRepos', false) // only this repo's merge requests
+    if (tab === 'reviews') state.reviews = null
     pinRepo(r.toplevel || r.path)
     setTab(tab || 'history')
   }
@@ -3844,17 +3939,17 @@ async function viewRepos() {
   }
   root.addEventListener('rov-summary', () => data && drawSummary())
   if (data) draw()
-  if (!data || Date.now() - rovState.at > 30000) load() // stale: read again behind what is shown
+  if (!data) body.append(h('div', { class: 'empty' }, t('Refresh Overview to read repositories')))
   return root
 }
 
 /* ---------- servers: SSH hosts whose projects the repository menu lists ---------- */
 let serverPoll = null
 /** Ask the worker which projects the servers have; while a server is still being searched, ask again. */
-async function loadServerRepos({ refresh = false } = {}) {
+async function loadServerRepos({ refresh = false, progress = false } = {}) {
   clearTimeout(serverPoll)
   try {
-    const r = await request('servers.repos', { refresh }, refresh ? 60_000 : 30_000)
+    const r = await request(refresh ? 'servers.repos' : 'servers.cached', refresh ? { refresh: true } : {}, refresh ? 60_000 : 30000)
     state.servers = r.servers || []
     state.serverRepos = r.repos || []
     state.serversAt = Date.now()
@@ -3862,7 +3957,10 @@ async function loadServerRepos({ refresh = false } = {}) {
     state.serversAt = Date.now()
     if (refresh) toast(e.message, 'error')
   }
-  if (state.servers.some((x) => x.scanning)) serverPoll = setTimeout(() => loadServerRepos().then(() => document.querySelector('.servers-sheet') && renderServers()), 3000)
+  // Any subsequent read must stay on the cache-only lane, including scan progress.
+  if ((refresh || progress) && state.servers.some((x) => x.scanning)) serverPoll = setTimeout(() => {
+    if (document.querySelector('.servers-sheet')) return loadServerRepos({ progress: true }).then(renderServers)
+  }, 3000)
   return state.servers
 }
 function serversHint() {
@@ -4005,6 +4103,111 @@ function pinRepo(p) {
 /* =========================================================================
    header
    ========================================================================= */
+async function chooseWorkspaceRepository() {
+  const body = h('div', null, h('p', { class: 'dim' }, t('Reading the focused local workspace folder…')))
+  openSheet(t('Find repositories in focused workspace'), body)
+  const sheet = state.sheets.at(-1)
+  try {
+    const listing = await request('workspace.repos.scan', {}, 15000)
+    if (!body.isConnected) return
+    if (listing.error) throw new Error(listing.error)
+    const rows = listing.repos.map((relative) => h('button', { class: 'btn sm', onClick: async (e) => {
+      const button = e.currentTarget
+      button.disabled = true
+      const selected = await request('workspace.repos.select', { ticket: listing.ticket, relative }).catch(() => null)
+      if (!body.isConnected) return
+      if (state.sheets.at(-1) !== sheet) { button.disabled = false; return }
+      if (!selected || selected.workspaceId !== listing.workspaceId || selected.relative !== relative) {
+        button.disabled = false
+        return toast(t('Workspace selection expired. Scan the focused workspace again.'), 'error')
+      }
+      closeSheet()
+      state.folder = null
+      state.pinned = selected.repo
+      setRepo(selected.repo, selected)
+      state.loadingRepo = false
+      renderHeader()
+      renderTabs()
+      renderFolderBar()
+      renderManualStart()
+    } }, icon('branch', 12), relative === '.' ? t('Workspace root repository') : relative))
+    append(clear(body), [h('p', { class: 'dim mono' }, listing.root),
+      listing.partial && h('p', { class: 'banner' }, t('Partial scan ({reasons}). Some repositories may not be listed.', { reasons: listing.reasons.join(', ') })),
+      h('p', { class: 'dim' }, t('Hidden folders, symlinks, Gitfiles and other mounts are not followed.')),
+      rows.length ? h('div', { class: 'actions-wrap' }, rows) : h('p', null, t('No repositories found within the scan bounds'))])
+  } catch (e) {
+    if (body.isConnected) clear(body).append(h('p', { class: 'banner' }, e.message))
+  }
+}
+
+async function openAutomationSettings() {
+  const body = h('div', null, h('p', { class: 'dim' }, t('Reading the focused Orca workspace…')))
+  openSheet(t('Automation'), body)
+  const sheet = state.sheets.at(-1)
+  const active = () => body.isConnected && state.sheets.at(-1) === sheet
+  const read = () => request('automation.settings.read', {}).catch(() => null)
+  const unavailable = () => clear(body).append(h('p', { class: 'banner', role: 'status' }, t('Workspace settings unavailable or focus changed. Reopen Automation.')))
+  const snapshot = await read()
+  if (!active()) return
+  if (!snapshot) return unavailable()
+
+  function drawProcess(container, { process, title, fields, values }) {
+    clear(container).append(h('legend', null, t(title)))
+    if (!values) return container.append(h('p', { class: 'banner' }, t('Settings unavailable; automation is disabled.')))
+    const source = (workspace) => workspace ? t('Workspace override') : t('Global default')
+    const onOff = (enabled) => enabled ? t('On') : t('Off')
+    const mode = h('select', null, [['inherit', t('Inherit')], ['on', t('On')], ['off', t('Off')]].map(([key, text]) => h('option', { value: key }, text)))
+    mode.value = values.workspace.mode
+    const inputs = new Map()
+    container.append(h('label', null, t('Workspace policy'), ' ', mode), h('p', { class: 'dim' },
+      `${t('Effective')}: ${onOff(values.enabled)} (${source(values.workspace.mode !== 'inherit')}) · ${t('Global default')}: ${onOff(values.global.enabled)}`))
+    for (const [key, { min, max, label }] of Object.entries(fields)) {
+      const override = values.workspace.timing?.[key]
+      const input = h('input', { type: 'number', min, max, step: 1, placeholder: t('Inherit') })
+      input.value = override ?? ''
+      inputs.set(key, input)
+      container.append(h('label', null, `${t(label)} (ms) `, input), h('p', { class: 'dim' },
+        `${t('Effective')}: ${values.timing[key]} ms (${source(override !== undefined)}) · ${t('Global default')}: ${values.global.timing[key]} ms · ${min}–${max} ms`))
+    }
+    const message = h('p', { class: 'dim', role: 'status' })
+    const save = h('button', { class: 'btn sm', onClick: async () => {
+      const timing = {}
+      for (const [key, input] of inputs) {
+        const text = String(input.value)
+        if (!text && !input.validity?.badInput) continue
+        const number = Number(text)
+        if (!/^\d+$/.test(text) || !Number.isInteger(number) || number < fields[key].min || number > fields[key].max) {
+          message.textContent = t('Enter a whole number within the displayed bounds, or leave the field blank to inherit.')
+          input.focus()
+          return
+        }
+        timing[key] = number
+      }
+      save.disabled = true
+      const saved = await request('automation.settings.save', { id: snapshot.id, process, values: { mode: mode.value, timing } }).catch(() => false)
+      const current = await read()
+      if (!active()) return
+      if (current?.id !== snapshot.id) return unavailable()
+      if (!saved) {
+        message.textContent = t('Save could not be verified.')
+        save.disabled = false
+        return
+      }
+      drawProcess(container, current.processes.find((row) => row.process === process))
+      container.append(h('p', { class: 'dim', role: 'status' }, t('Saved and verified.')))
+    } }, t('Save'))
+    container.append(save, message)
+  }
+
+  clear(body).append(h('p', null, t('Focused Orca workspace'), ': ', snapshot.label), h('p', { class: 'dim mono' }, snapshot.id),
+    h('p', { class: 'dim' }, t('Blank timing fields inherit Orca plugin settings. Network automation requires an explicit refresh after changes.')))
+  for (const row of snapshot.processes) {
+    const container = h('fieldset', null)
+    drawProcess(container, row)
+    body.append(container)
+  }
+}
+
 function renderHeader() {
   const st = state.status
   // on a server: its icon, so it is clear that actions run on another machine
@@ -4017,6 +4220,7 @@ function renderHeader() {
   if (side && !side.querySelector('svg')) clear(side).append(icon('menu', 16))
 
   const tb = clear($('#toolbar'))
+  tb.append(h('button', { class: 'btn sm', onClick: openAutomationSettings }, t('Automation')))
   const dis = !state.repo || !st
   // In the full tab the main actions carry a label, like a toolbar; in the narrow panel icons only.
   const phoneLbl = (b, text) => (b.append(h('span', { class: 'tb-label tb-phone' }, text)), b) // only phones show it
@@ -4066,7 +4270,18 @@ function renderHeader() {
     h('button', { class: `rov-nav-btn ${state.tab === 'repos' ? 'on' : ''}`, title: t('Repo Overview: every repository, its changes, pipelines and merge requests'), onClick: () => (state.tab === 'repos' ? setTab(store.get('lastTabBeforeRepos', 'history')) : reposOverview()) }, icon('grid', 12), h('span', { class: 'rov-nav-t' }, t('Repo Overview'))),
     // ahead/behind live on the Pull and Push buttons; here only what they cannot say
     !st.upstream && st.branch && h('span', { class: 'sync', title: t('This branch has no remote branch yet: Push publishes it') }, t('not published')),
-    ciBadge()
+    state.workspaceRepoScope && h('span', { class: 'dim', title: `${state.workspaceRepoScope.root} · ${state.workspaceRepoScope.workspaceId}` }, t('Workspace selection')),
+    h('button', { class: 'btn sm', onClick: chooseWorkspaceRepository }, icon('folder', 12), t('Find workspace repositories')),
+    ciBadge(),
+    panelMetadataSnapshot && h('span', { class: 'dim', title: t('Metadata only: HEAD and known operation markers. Working tree, conflicts and ahead/behind were not checked.') },
+      `${t('Git metadata snapshot')} · ${panelMetadataSnapshot.branch || panelMetadataSnapshot.detached} · ${panelMetadataSnapshot.markers.join(', ') || t('No known operation markers')} · ${new Date(panelMetadataSnapshot.checkedAt).toLocaleTimeString()}`),
+    panelReturnHead && h('span', { class: 'dim', title: t('Only local HEAD was read on panel return; Git status was not refreshed') }, t('Panel return HEAD: {head}', { head: panelReturnHead.branch || panelReturnHead.detached })),
+    h('button', { class: 'btn sm ci-refresh', onClick: async (e) => {
+      const button = e.currentTarget
+      button.disabled = true
+      try { await loadCi() } finally { button.disabled = false }
+    } }, icon('refresh', 12), t('Refresh CI')),
+    panelReturnArmedRepo === state.repo && h('button', { class: 'btn sm', onClick: () => loadCi('scoped') }, icon('refresh', 12), t('Refresh scoped CI summary'))
   ])
 }
 
@@ -4089,6 +4304,7 @@ async function manualRefresh() {
   let ok = false
   try {
     await refreshAll(true)
+    if (state.status) void armPanelReturn(state.repo, state.workspaceRepoScope)
     ok = true
   } finally {
     setWorking('refresh', false, ok)
@@ -4217,6 +4433,9 @@ function renderTabs() {
   if (on && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = Math.max(0, on.offsetLeft - (nav.clientWidth - on.offsetWidth) / 2)
 }
 function setTab(id) {
+  if (id !== 'reviews') stopProjectReviewAutomation()
+  if (id !== 'pipelines') stopScopedPipelines()
+  if (id !== 'repos') stopOverviewReads()
   state.tab = id
   document.querySelector('.rov-nav-btn')?.classList.toggle('on', id === 'repos')
   clearSheets()
@@ -4254,28 +4473,27 @@ async function refreshAll(full = false) {
       if (state.repo !== before && state.status) renderAll() // snapshot of the new repo: show it now
     }
     const repo = state.repo
+    const workspaceScope = state.workspaceRepoScope
     if (repo) {
       try {
         const [st, refs] = await Promise.all([call('status', full ? { fresh: true } : {}), call('refs').catch(() => state.refs)])
-        if (repo !== state.repo) return // switched meanwhile: the queued refresh handles the new repo
+        if (repo !== state.repo || workspaceScope !== state.workspaceRepoScope) return
         // any branch, tag or remote moving (our own push, fetch, commit…) redraws the graph's labels
         if (state.status && (st.oid !== state.status.oid || st.refsSig !== state.status.refsSig)) state.history.stale = true
+        if (state.status && st.branch !== state.status.branch) stopProjectReviewAutomation()
         state.status = st
         state.refs = refs
         state.loadingRepo = false
-        prefetchReviews()
       } catch (e) {
-        if (repo !== state.repo) return
+        if (repo !== state.repo || workspaceScope !== state.workspaceRepoScope) return
         state.status = null
         state.statusError = e.message
         state.loadingRepo = false
       }
     } else state.status = null
     if (full) state.history.stale = true // reload quietly instead of emptying the list
-    if (full) state.ci = null // an explicit Refresh asks CI again too
     await renderAll()
-    snap.save()
-    loadCi()
+    if (!state.workspaceRepoScope) snap.save()
   })()
   try {
     await refreshing
@@ -4368,7 +4586,7 @@ async function renderView({ force = false } = {}) {
   }
   // Switching tabs: show that tab as it was last time at once (it is replaced as soon as the fresh one
   // is built), or placeholder rows if it takes a moment, so a click never waits on git or the network.
-  const snapKey = `${state.repo}|${state.tab}`
+  const snapKey = `${state.workspaceRepoScope ? scopedRepoKey(state.repo) : state.repo}|${state.tab}`
   // only plain lists: tabs with forms, menus or their own caches (Graph, Commit, Review, Pipelines,
   // Settings) are fast already and must never show an old copy
   const snapshots = SNAP_TABS.has(state.tab)
@@ -4464,6 +4682,7 @@ function emptyRepo() {
 
 function openSheet(title, body, actions = []) {
   const under = state.sheets[state.sheets.length - 1]
+  under?.stopScopedAutomation?.()
   // stacked on another sheet: Back returns to it (Esc too); Close shuts them all
   const back = under && h('button', { class: 'sheet-back', title: t('Back (Esc)'), 'aria-label': t('Back'), onClick: closeSheet }, icon('left', 14), h('span', { class: 'sheet-back-t' }, under.dock ? t('Details') : t('Back')))
   const closeAll = () => {
@@ -4481,6 +4700,7 @@ function openSheet(title, body, actions = []) {
 }
 function closeSheet() {
   const gone = state.sheets.pop()
+  gone?.stopScopedAutomation?.()
   gone?.el.remove()
   if (gone?.dock) {
     state.history.open = null
@@ -4507,6 +4727,7 @@ document.addEventListener(
 )
 /** Drop every sheet (tab or repository switch). */
 function clearSheets() {
+  state.sheets.at(-1)?.stopScopedAutomation?.()
   state.sheets = []
   document.querySelectorAll('.sheet-host > .sheet').forEach((x) => x.remove())
   syncDock()
@@ -8449,66 +8670,242 @@ const ciBusy = (it) => it.ci === 'running' || it.ci === 'pending'
 function mergedStillRunning(it) {
   return it.state === 'merged' && !!it.recent && ciBusy(it) && (it.watched || isMine(it) || it.roles.includes('review') || it.roles.includes('assigned') || it.roles.includes('repo'))
 }
-/**
- * The Review & MR count without opening the tab: the last list at once (from this device), then a
- * fresh one in the background, at most every two minutes per repository.
- */
-function prefetchReviews() {
-  if (!IN_TAB || !state.repo) return
-  if (!state.reviews || state.reviews.repo !== state.repo) {
-    const cached = store.get('reviewsCache', null)
-    if (cached?.repo === state.repo) (state.reviews = cached), renderTabs()
-  }
-  const fresh = state.reviews?.repo === state.repo && Date.now() - state.reviews.at < 120000
-  if (!fresh && !reviewsLoading) loadReviews(true).catch(() => {})
+
+let projectReviewAutomation = null
+let projectReviewTimer = null
+let projectReviewGeneration = 0
+
+function stopProjectReviewAutomation() {
+  projectReviewGeneration++
+  projectReviewTimer?.()
+  projectReviewTimer = null
+  if (projectReviewAutomation) request('reviews.autoStop', projectReviewAutomation).catch(() => {})
+  projectReviewAutomation = null
 }
-async function loadReviews(force, fresh = false) {
-  if (!force && state.reviews && state.reviews.repo === state.repo && Date.now() - state.reviews.at < 120000) return state.reviews
+
+function projectReviewActive(repo) {
+  return state.repo === repo && state.tab === 'reviews' && isShown() && document.hasFocus()
+}
+
+function scheduleScopedReads(route, session, firstDelay, active, publish, stop) {
+  let timer = null, cancelled = false
+  const cancel = () => { cancelled = true; clearTimeout(timer) }
+  const schedule = (delay) => {
+    if (!Number.isInteger(delay) || delay < 1 || delay > 3_600_000) return stop()
+    timer = setTimeout(async () => {
+      if (cancelled) return
+      if (!active()) return stop()
+      const result = await request(`${route}.autoRead`, session, 70_000).catch(() => null)
+      if (cancelled) return
+      if (!active() || !result || (result.data && !publish(result.data))) return stop()
+      schedule(result.delayMs)
+    }, delay)
+  }
+  schedule(firstDelay)
+  return cancel
+}
+function armProjectReviewAutomation(repo, automation, owner) {
+  const session = { repo, panel: panelReturnScope, ticket: automation.ticket }
+  if (owner !== projectReviewGeneration || !projectReviewActive(repo) || state.reviews?.scope !== 'project') {
+    request('reviews.autoStop', session).catch(() => {})
+    return
+  }
+  projectReviewAutomation = session
+  const active = () => projectReviewAutomation === session && projectReviewActive(repo) && state.reviews?.scope === 'project'
+  projectReviewTimer = scheduleScopedReads('reviews', session, automation.delayMs, active, (data) => {
+    if (data.repoPath !== state.reviews.repoPath) return false
+    state.projectReviews = state.reviews = { ...data, repo, scope: 'project', at: Date.now() }
+    store.set('projectReviewsCache', state.projectReviews)
+    renderTabs()
+    renderView({ force: true })
+    return true
+  }, stopProjectReviewAutomation)
+}
+
+async function loadReviews(force, fresh = false, scope = 'project', mayArm = false) {
+  if (scope === 'inbox' || mayArm) stopProjectReviewAutomation()
+  if (!force && state.reviews?.scope === scope && state.reviews.repo === state.repo && Date.now() - state.reviews.at < 120000) return state.reviews
   if (force && state.rvMore?.repo === state.repo && !mergedLoading) state.rvMore = null // a fresh list: merged ones again too
   const repo = state.repo
-  reviewsLoading ||= request('reviews.list', { repo, fresh }, 90000) // fresh: the Refresh button, past the shared answer
-    .then((r) => {
+  const workspaceScope = state.workspaceRepoScope
+  if (reviewsLoading?.repo === repo && reviewsLoading.scope === scope && reviewsLoading.workspaceScope === workspaceScope) return reviewsLoading.promise
+  const pending = { repo, scope, workspaceScope }
+  const owner = projectReviewGeneration
+  const automationPanel = mayArm && scope === 'project' && panelReturnArmedRepo === repo && projectReviewActive(repo) ? panelReturnScope : undefined
+  pending.promise = request(scope === 'inbox' ? 'reviews.inbox' : 'reviews.project', scope === 'inbox' ? { repo, fresh } : { repo, automationPanel }, 90000)
+    .then(({ automation, ...answer }) => {
+      if (state.repo !== repo || state.workspaceRepoScope !== workspaceScope || reviewsLoading !== pending) {
+        if (automation && automationPanel) request('reviews.autoStop', { repo, panel: automationPanel, ticket: automation.ticket }).catch(() => {})
+        return null
+      }
+      let r = answer
       // a host that did not answer this time keeps its last list (and its error shows above it)
       const failed = new Set((r.errors || []).map((e) => String(e).split(': ')[0]))
-      const prev = state.reviews?.items || []
+      const prev = state.reviews?.repo === repo && state.reviews.scope === scope ? state.reviews.items || [] : []
       const kept = prev.filter((it) => failed.has(it.host) && !r.items.some((x) => x.url === it.url))
       if (kept.length) r = { ...r, items: [...r.items, ...kept].sort((a, b) => b.updated - a.updated) }
-      state.reviews = { ...r, repo, at: Date.now() }
-      store.set('reviewsCache', state.reviews)
+      if (state.reviews?.scope !== scope) {
+        state.rvSel?.clear()
+        state.rvQ = null
+        state.rvMore = null
+      }
+      state.reviews = { ...r, scope, repo, at: Date.now() }
+      if (scope === 'project') {
+        state.projectReviews = state.reviews
+        if (!workspaceScope) store.set('projectReviewsCache', state.reviews)
+      }
+      if (automation && automationPanel) armProjectReviewAutomation(repo, automation, owner)
       renderTabs()
       return state.reviews
     })
-    .finally(() => (reviewsLoading = null))
-  return reviewsLoading
+    .finally(() => { if (reviewsLoading === pending) reviewsLoading = null })
+  reviewsLoading = pending
+  return pending.promise
 }
 
-let queueChecked = false
+function reviewQueueRefreshButton() {
+  return h('button', { class: 'btn sm', onClick: async (e) => {
+    const button = e.currentTarget
+    button.disabled = true
+    try { applyQueue(await request('reviews.queueState', {}, 15000)) }
+    catch (err) { toast(err.message, 'error') } finally { button.disabled = false }
+  } }, icon('refresh', 12), t('Refresh merge queue'))
+}
+
+async function openAccountInbox() {
+  const body = h('div', null, h('p', { class: 'dim' }, t('Reading selected account settings…')))
+  openSheet(t('GitHub.com account inbox'), body)
+  const sheet = state.sheets.at(-1)
+  const origin = 'https://github.com'
+  let selected, timer, session, generation = 0
+  const stop = sheet.stopScopedAutomation = () => {
+    generation++
+    clearTimeout(timer)
+    if (session) request('accountInbox.autoStop', session).catch(() => {})
+    session = null
+  }
+  const visible = () => body.isConnected && state.sheets.at(-1) === sheet
+  const active = (owner) => generation === owner && visible() && isShown() && document.hasFocus()
+  const initial = await request('accountInbox.settings', {}).catch(() => null)
+  if (!visible()) return
+  selected = initial
+  const onEdit = () => { stop(); reflect() }
+  const originInput = h('select', { onChange: onEdit }, h('option', { value: '' }, t('Select origin')), h('option', { value: origin }, origin))
+  originInput.value = selected?.origin || ''
+  const login = h('input', { type: 'text', maxlength: 39, autocomplete: 'off', spellcheck: 'false', onInput: onEdit })
+  login.value = selected?.login || ''
+  const message = h('p', { class: 'dim', role: 'status' })
+  const results = h('div', { class: 'pipe-list' })
+  const status = h('p', { class: 'dim' })
+  const reflect = () => {
+    status.textContent = selected ? `${selected.login} @ ${selected.origin} · ${selected.enabled ? t('Auto-refresh enabled; refresh to start') : t('Auto-refresh off')}` : t('No confirmed account; auto-refresh off')
+    refresh.disabled = !selected || originInput.value !== selected.origin || login.value.toLowerCase() !== selected.login.toLowerCase()
+    disable.disabled = !selected?.enabled
+    notifyButton.disabled = !selected
+    notifyButton.textContent = selected?.notifications ? t('Turn off account notifications') : t('Enable account notifications')
+  }
+  const update = (data) => {
+    if (data?.origin !== origin || data.login !== selected?.login) return false
+    clear(results).append(h('p', { class: 'dim', title: new Date(data.checkedAt).toISOString() },
+      `${t('Account inbox snapshot')} · ${new Date(data.checkedAt).toLocaleTimeString()}`),
+      ...data.items.map((row) => h('div', { class: 'pipe-job' }, h('button', { class: 'btn sm', onClick: () => openLink(row.url) }, `${row.repo} #${row.number}`),
+        h('span', null, row.title), h('span', { class: 'dim' }, row.roles.map((role) => t(role)).join(' · ')))),
+      ...(!data.items.length ? [h('p', { class: 'dim' }, t('No open pull requests in this snapshot.'))] : []))
+    return true
+  }
+  const perform = (operation, input, onResult) => async (e) => {
+    stop()
+    const owner = generation
+    const button = e.currentTarget
+    button.disabled = true
+    message.textContent = ''
+    try {
+      const answer = await request(operation, input(), 120000)
+      if (active(owner)) onResult(answer, owner)
+      else if (answer?.automation) request('accountInbox.autoStop', { panel: panelReturnScope, ticket: answer.automation.ticket }).catch(() => {})
+    } catch (error) { if (active(owner)) message.textContent = error.message }
+    finally { button.disabled = false; if (visible()) reflect() }
+  }
+  const save = (enabled) => perform('accountInbox.confirm', () => ({ origin: originInput.value, login: login.value, enabled }), (answer) => {
+    selected = answer
+    originInput.value = answer.origin
+    login.value = answer.login
+    clear(results)
+    message.textContent = t('Account confirmed and settings verified.')
+  })
+  const disable = h('button', { class: 'btn sm', onClick: perform('accountInbox.disable', () => ({}), (answer) => { selected = answer }) }, t('Turn off inbox auto-refresh'))
+  const notifyButton = h('button', { class: 'btn sm', onClick: async () => {
+    if (!selected || !visible()) return
+    const { origin, login, accountId, notifications } = selected
+    notifyButton.disabled = true
+    try {
+      const answer = await request('accountInbox.notifications', { origin, login, accountId, notifications: !notifications })
+      if (visible() && selected?.accountId === accountId && selected?.login === login) {
+        selected = answer
+        message.textContent = answer.notifications ? t('Account notifications enabled for future automatic samples.') : t('Account notifications off.')
+      }
+    } catch (error) { if (visible()) message.textContent = error.message }
+    finally { if (visible()) reflect() }
+  } })
+  const refresh = h('button', { class: 'btn sm', onClick: perform('accountInbox.refresh', () => ({ panel: panelReturnScope }), (answer, owner) => {
+    const nextSession = answer.automation && { panel: panelReturnScope, ticket: answer.automation.ticket }
+    if (!update(answer) || !nextSession) {
+      if (nextSession) request('accountInbox.autoStop', nextSession).catch(() => {})
+      return
+    }
+    session = nextSession
+    const schedule = (delay) => {
+      if (!Number.isInteger(delay) || delay < 1 || delay > 3_600_000) return stop()
+      timer = setTimeout(async () => {
+        if (session !== nextSession) return
+        if (!active(owner)) return stop()
+        const next = await request('accountInbox.autoRead', nextSession, 120000).catch(() => null)
+        if (session !== nextSession) return
+        if (!active(owner) || !next || (next.data && !update(next.data))) return stop()
+        schedule(next.delayMs)
+      }, delay)
+    }
+    schedule(answer.automation.delayMs)
+  }) }, t('Refresh selected account inbox'))
+  reflect()
+  clear(body).append(h('p', { class: 'banner' }, t('This account-wide inbox may include repositories not open in Orca. Workspace OFF does not filter results.')),
+    h('p', { class: 'dim' }, t('Shows up to 30 open pull requests per role: review requested, assigned, and authored.')),
+    h('p', { class: 'dim' }, t('Account notifications are optional. They summarize newly requested reviews and assignments from automatic refreshes without including pull request details.')),
+    h('label', null, t('Origin'), ' ', originInput), h('label', null, t('Exact GitHub login'), ' ', login), status,
+    h('div', { class: 'actions-wrap' }, h('button', { class: 'btn sm', onClick: save(false) }, t('Confirm account (manual only)')),
+      h('button', { class: 'btn sm', onClick: save(true) }, t('Confirm account and enable auto-refresh')), disable, refresh, notifyButton), message, results)
+}
+
+function reviewScopeButtons() {
+  return [h('button', { class: 'btn sm', onClick: openAccountInbox }, t('GitHub.com account inbox')), ...['project', 'inbox'].map((scope) => h('button', { class: 'btn sm', onClick: async (e) => {
+    const button = e.currentTarget
+    button.disabled = true
+    try {
+      await loadReviews(true, true, scope, scope === 'project')
+      if (state.tab === 'reviews') await renderView({ force: true })
+    } catch (err) { toast(err.message, 'error') } finally { button.disabled = false }
+  } }, icon('refresh', 12), scope === 'project' ? t('Refresh project PR / MR') : t('Refresh broad provider inbox (manual)')))]
+}
+
 async function viewReviews() {
-  // merges queued earlier keep running in the worker: show them after a reload too
-  if (!queueChecked) (queueChecked = true), watchQueue()
   state.rvSel ||= new Set()
   const root = h('div', { class: 'view reviews' })
-  // Show at once: the last list (even from an earlier session) while a fresh one loads behind it.
-  if (!state.reviews) state.reviews = store.get('reviewsCache', null)
-  const stale = !state.reviews || state.reviews.repo !== state.repo || Date.now() - state.reviews.at >= 120000
-  if (stale) {
-    const p = loadReviews(true).then(() => state.tab === 'reviews' && renderView({ force: true }))
-    if (!state.reviews) {
-      p.catch((e) => state.tab === 'reviews' && clear(root).append(h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message))))
-      root.append(h('div', { class: 'skeleton-list' }, h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })), h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })), h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' }))))
-      return root
-    }
-    p.catch(() => {})
+  if (!state.workspaceRepoScope && state.reviews?.repo !== state.repo) {
+    const cached = store.get('projectReviewsCache', null)
+    if (cached?.scope === 'project' && cached.repo === state.repo) state.projectReviews = state.reviews = cached
+  }
+  if (!state.reviews || state.reviews.repo !== state.repo) {
+    root.append(h('div', { class: 'empty' }, reviewScopeButtons(), reviewQueueRefreshButton()))
+    return root
   }
   const data = state.reviews
   const filter = RV_TABS.some(([k]) => k === state.reviewFilter) ? state.reviewFilter : 'todo'
   // Open: everyone's by default; For me = asked of me or assigned, Mine = opened by me
-  const who = filter === 'todo' ? store.get('rvWho', 'all') : 'all'
-  // All is always this repository's; Review can show this repository or every one
-  const allRepos = true // MR / PR always shows every repository; the project list narrows to one
+  const allRepos = data.scope === 'inbox'
+  const who = allRepos && filter === 'todo' ? store.get('rvWho', 'all') : 'all'
   const q = (state.rvQ ||= { text: '', repo: '', label: '' })
   // older merged ones loaded with Show more stay through refreshes (until the project changes)
-  const extra = state.rvMore?.repo === state.repo ? state.rvMore : null
+  const extra = state.rvMore?.repo === state.repo && state.rvMore.scope === data.scope ? state.rvMore : null
   const seen = new Set(data.items.map((it) => it.url))
   const allItems = extra ? data.items.concat(extra.items.filter((it) => !seen.has(it.url))) : data.items
   const inScope = allItems.filter((it) => allRepos || inThisRepo(it, data))
@@ -8541,15 +8938,16 @@ async function viewReviews() {
       where,
       seg,
       // whose: For me · Mine · Everyone (the Open tab)
-      filter === 'todo' &&
+      allRepos && filter === 'todo' &&
         h(
           'div',
           { class: 'segmented rv-who' },
           [['all', t('Everyone'), t('Every open one')], ['me', t('For me'), t('Asked to review or assigned to me')], ['can', t('Can merge'), t('The ones you may merge, assigned to you or not')], ['mine', t('Mine'), t('Opened by me')]].map(([k, l, tip]) => h('button', { class: who === k ? 'on' : '', title: tip, onClick: () => (store.set('rvWho', k), state.rvSel.clear(), renderView({ force: true })) }, l, k === 'me' && scoped.some(needsMe) ? h('span', { class: 'rv-n hot' }, String(scoped.filter(needsMe).length)) : null))
         ),
       h('span', { class: 'grow' }),
-      h('span', { class: 'dim rv-updated', style: { fontSize: '11.5px' } }, t('Updated {when}', { when: ago(data.at / 1000) })),
-      h('button', { class: 'btn sm', onClick: async (e) => ((e.currentTarget.disabled = true), await loadReviews(true, true).catch((err) => toast(err.message, 'error')), renderView({ force: true })) }, icon('refresh', 12), t('Refresh'))
+      h('span', { class: 'dim rv-updated' }, allRepos ? t('Broad provider inbox (manual)') : data.repoPath, ' · ', t('Updated {when}', { when: ago(data.at / 1000) })),
+      reviewQueueRefreshButton(),
+      reviewScopeButtons()
     )
   )
 
@@ -8606,7 +9004,7 @@ async function viewReviews() {
           p.provider === 'bitbucket' && p.problem && h('button', { class: 'btn sm primary', onClick: async () => (await confirmBox(t('Replace the saved login for {host}?', { host: p.host }), t('Git forgets the login it keeps for {host}, then asks for your Bitbucket user name and the API token and saves them. With Git Credential Manager, it is set to ask for them instead of signing in with the browser. Pushing and pulling over HTTPS use the new login too.', { host: p.host }), t('Replace'))) && step('bb-relogin')() }, icon('user', 12), t('Replace the saved login')),
           p.provider !== 'bitbucket' && !p.installed && p.canInstall && h('button', { class: 'btn sm', onClick: step(`${p.cli}-install`) }, icon('download', 12), t('1. Install {cli}', { cli: p.cli })),
           p.provider !== 'bitbucket' && h('button', { class: 'btn sm', disabled: !p.installed, onClick: step(`${p.cli}-login`) }, icon('user', 12), p.installed ? t('Sign in') : t('2. Sign in')),
-          h('button', { class: 'btn sm', onClick: async () => (await loadReviews(true).catch((e) => toast(e.message, 'error')), renderView({ force: true })) }, icon('refresh', 12), t('Check again'))
+          h('button', { class: 'btn sm', onClick: async () => (await loadReviews(true, true, data.scope).catch((e) => toast(e.message, 'error')), renderView({ force: true })) }, icon('refresh', 12), t('Check again'))
         )
       )
     )
@@ -8696,8 +9094,6 @@ async function viewReviews() {
   } else for (const it of items) list.append(reviewRow(it, { onSelect, filter, showRepo: true }))
   root.append(list)
   if (filter === 'all') {
-    // merged ones are fetched only here, when All is open (GitHub limits how often it is searched)
-    if (!extra && !mergedLoading) loadMerged(1)
     root.append(moreMergedFooter(data, extra, words.length > 0 || !!q.repo || !!q.label))
   }
 
@@ -8911,10 +9307,13 @@ async function rowDone(row, action, it) {
 
 /** After any action: read the list again from GitHub/GitLab (with a retry, as they take a moment). */
 async function refreshReviewsAfterAction() {
+  const repo = state.repo
+  const scope = state.reviews?.scope || 'project'
   if (state.tab === 'reviews') renderView({ force: true })
   renderTabs()
   await new Promise((r) => setTimeout(r, 700))
-  await loadReviews(true).catch(() => {})
+  if (state.repo !== repo || (state.reviews?.scope || 'project') !== scope) return
+  await loadReviews(true, false, scope).catch(() => {})
   if (state.tab === 'reviews') renderView({ force: true })
 }
 
@@ -8935,17 +9334,20 @@ function mergedDay(ts) {
 let mergedLoading = null
 /** One page of merged ones into state.rvMore; the list redraws when it lands. */
 function loadMerged(page) {
+  if (mergedLoading) return mergedLoading
   const repo = state.repo
-  mergedLoading = request('reviews.moreMerged', { repo, page }, 60000)
+  const data = state.reviews
+  const scope = data.scope
+  mergedLoading = request(scope === 'inbox' ? 'reviews.moreMerged' : 'reviews.projectMoreMerged', { repo, page }, 60000)
     .then((r) => {
-      const prev = page > 1 && state.rvMore?.repo === repo ? state.rvMore.items : []
+      if (state.repo !== repo || state.reviews !== data) return
+      const prev = page > 1 && state.rvMore?.repo === repo && state.rvMore.scope === scope ? state.rvMore.items : []
       const got = r.items || []
-      state.rvMore = { repo, page, more: !!r.moreMerged && got.length > 0, items: prev.concat(got) }
-      if (page > 1 && !got.length) toast(t('No older merged merge requests'))
+      state.rvMore = { repo, scope, page, more: !!r.moreMerged && (scope === 'project' ? page < 50 : got.length > 0), items: prev.concat(got) }
+      if (!state.rvMore.more && !got.length) toast(t('No older merged merge requests'))
     })
     .catch((e) => {
-      if (page === 1) state.rvMore = { repo, page: 1, more: false, items: [], error: e.message }
-      else toast(e.message, 'error')
+      if (state.repo === repo && state.reviews === data) toast(e.message, 'error')
     })
     .finally(() => {
       mergedLoading = null
@@ -8955,37 +9357,16 @@ function loadMerged(page) {
 }
 function moreMergedFooter(data, extra, filtering) {
   const foot = h('div', { class: 'rv-more' })
-  if (!extra || (mergedLoading && extra.page === 1 && !extra.items.length)) {
-    foot.append(h('span', { class: 'dim' }, h('span', { class: 'spinner sm' }), t('Loading merged merge requests…')))
-    return foot
-  }
-  if (extra.error) {
-    foot.append(h('span', { class: 'dim' }, icon('alert', 12), extra.error), h('button', { class: 'btn sm', onClick: () => ((state.rvMore = null), loadMerged(1), renderView({ force: true })) }, t('Try again')))
-    return foot
-  }
-  const more = extra.more
+  const more = extra ? extra.more : data.scope === 'inbox' || data.moreMerged
   if (!more) {
     if (extra || data.items.some((it) => !isOpenMr(it))) foot.append(h('span', { class: 'dim' }, icon('check', 12), t('No older merged merge requests')))
     return foot
   }
-  const btn = h('button', { class: 'btn rv-more-btn', title: t('Load the next older merged merge requests') }, icon('down', 12), t('Show more merged'))
-  btn.addEventListener('click', async () => {
-    btn.disabled = true
-    clear(btn).append(h('span', { class: 'spinner sm' }), t('Loading older merged…'))
-    const page = (extra?.page || 1) + 1
-    try {
-      const r = await request('reviews.moreMerged', { repo: state.repo, page }, 60000)
-      const prev = state.rvMore?.repo === state.repo ? state.rvMore.items : []
-      const got = r.items || []
-      state.rvMore = { repo: state.repo, page, more: !!r.moreMerged && got.length > 0, items: prev.concat(got) }
-      renderView({ force: true })
-      if (!got.length) toast(t('No older merged merge requests'))
-    } catch (e) {
-      toast(e.message, 'error')
-      btn.disabled = false
-      clear(btn).append(icon('down', 12), t('Show more merged'))
-    }
-  })
+  const btn = h('button', { class: 'btn rv-more-btn', disabled: !!mergedLoading, title: t('Load the next older merged merge requests'), onClick: async (e) => {
+    const button = e.currentTarget
+    button.disabled = true
+    try { await loadMerged((extra?.page || 0) + 1) } finally { button.disabled = false }
+  } }, icon('down', 12), t('Show more merged'))
   foot.append(btn)
   if (filtering) foot.append(h('span', { class: 'dim rv-more-hint' }, t('Search and filters look only at what is loaded: show more to search older ones')))
   return foot
@@ -9558,7 +9939,6 @@ const pipeBadge = (st) => h('span', { class: `ci ci-${st} pipe-state` }, ciIcon(
 /* =========================================================================
    Pipelines tab: the latest runs of every branch in one place
    ========================================================================= */
-let pipesTimer = null
 const PIPE_SRC = { push: t('push'), merge_request_event: t('merge request'), pull_request: t('pull request'), schedule: t('schedule'), web: t('run by hand'), api: 'API', trigger: t('trigger'), pipeline: t('downstream'), parent_pipeline: t('child'), workflow_dispatch: t('run by hand'), chat: t('chat'), external: t('external') }
 /** A pipeline's ref the way GitLab shows it: a merge request as !N, a tag with its icon, else the branch. */
 function refChip(p) {
@@ -9568,28 +9948,74 @@ function refChip(p) {
   if (p.tag) return h('span', { class: 'ref tag', title: t('Tag {name}', { name: p.branch }) }, icon('tag', 10), h('span', { class: 'ref-t' }, p.branch))
   return h('span', { class: 'ref', title: p.branch }, icon('branch', 10), h('span', { class: 'ref-t' }, p.branch || '?'))
 }
-// The last list per repository: the tab shows it at once, then refreshes in the background.
-const pipesCache = new Map() // repo → { at, data, full }
+// Reopening the tab shows the last explicit list without refreshing it.
+const pipesCache = new Map()
 let pipesLoading = null
+let scopedPipesGeneration = 0, scopedPipesSession = null, scopedPipesTimer = null, scopedPipesSnapshot = null, scopedPipesBusy = false
+function stopScopedPipelines() {
+  scopedPipesGeneration++
+  clearTimeout(scopedPipesTimer)
+  scopedPipesTimer = null
+  if (scopedPipesSession) request('pipelineList.autoStop', scopedPipesSession).catch(() => {})
+  scopedPipesSession = null
+}
+async function refreshScopedPipelines() {
+  const { repo, workspaceRepoScope: scope, status } = state
+  const sha = status?.oid
+  if (scopedPipesBusy || !repo || !sha || panelReturnArmedRepo !== repo || state.tab !== 'pipelines' || !isShown() || !document.hasFocus()) return
+  stopScopedPipelines()
+  const owner = scopedPipesGeneration
+  const active = () => scopedPipesGeneration === owner && state.repo === repo && state.workspaceRepoScope === scope && state.status?.oid === sha &&
+    state.status?.branch === status.branch && state.tab === 'pipelines' && isShown() && document.hasFocus()
+  const redraw = () => { if (!document.querySelector('.overlay, .sheet')) renderView({ force: true }) }
+  const update = (data) => {
+    if (data.sha !== sha) return false
+    scopedPipesSnapshot = { repo, scope, sha, branch: status.branch, data }
+    redraw()
+    return true
+  }
+  scopedPipesBusy = true
+  try {
+    const { automation, ...data } = await request('pipelineList.refresh', { repo, panel: panelReturnScope, oid: sha }, 90000)
+    const session = automation && { repo, panel: panelReturnScope, ticket: automation.ticket }
+    if (!active() || !update(data)) {
+      if (session) request('pipelineList.autoStop', session).catch(() => {})
+      return
+    }
+    if (!session) return
+    scopedPipesSession = session
+    const schedule = (delay) => {
+      if (!Number.isInteger(delay) || delay < 1 || delay > 3_600_000) return stopScopedPipelines()
+      scopedPipesTimer = setTimeout(async () => {
+        if (scopedPipesSession !== session) return
+        if (!active()) return stopScopedPipelines()
+        const next = await request('pipelineList.autoRead', session, 90000).catch(() => null)
+        if (scopedPipesSession !== session) return
+        if (!active() || !next || (next.data && !update(next.data))) return stopScopedPipelines()
+        schedule(next.delayMs)
+      }, delay)
+    }
+    schedule(automation.delayMs)
+  } catch (e) {
+    if (active()) toast(e.message, 'error')
+  } finally { scopedPipesBusy = false }
+}
 function refreshPipes(repo) {
+  if (!repo || repo !== state.repo) return Promise.resolve()
   if (pipesLoading?.repo === repo) return pipesLoading.p
-  const had = pipesCache.get(repo)
-  // first time: the bare list first (one request), so rows show while the details load
-  const steps = had?.full ? [{ all: true }] : [{ all: true, light: true }, { all: true }]
+  stopScopedPipelines()
+  scopedPipesSnapshot = null
   const redraw = () => state.repo === repo && state.tab === 'pipelines' && !document.querySelector('.overlay, .sheet') && renderView({ force: true })
   const p = (async () => {
     try {
-      for (const args of steps) {
-        const data = await call('pipelines', args)
-        pipesCache.set(repo, { at: Date.now(), data, full: !args.light })
-        if (args.light) redraw() // the rows now; the details follow
-      }
+      const data = await request('git', { op: 'pipelines', repo, args: { all: true } }, 120000)
+      pipesCache.set(repo, { data })
     } catch (e) {
       // no list yet: the tab says why; a list already shown stays, with a toast
       if (!pipesCache.get(repo)?.data) pipesCache.set(repo, { at: Date.now(), error: e.message })
       else if (state.tab === 'pipelines' && state.repo === repo) toast(e.message, 'error') // not for a repo left behind
     } finally {
-      pipesLoading = null
+      if (pipesLoading?.repo === repo) pipesLoading = null
       redraw()
     }
   })()
@@ -9597,18 +10023,18 @@ function refreshPipes(repo) {
   return p
 }
 async function viewPipelinesTab() {
-  clearTimeout(pipesTimer)
   const root = h('div', { class: 'view pipes-tab' })
   const repo = state.repo
-  const c = pipesCache.get(repo)
-  // stale (or details missing): refresh in the background; a failure waits for Try again
-  if (!pipesLoading && !c?.error && (!c || !c.full || Date.now() - c.at > 4000)) refreshPipes(repo)
+  const scoped = scopedPipesSnapshot?.repo === repo && scopedPipesSnapshot?.scope === state.workspaceRepoScope &&
+    scopedPipesSnapshot?.sha === state.status?.oid && scopedPipesSnapshot?.branch === state.status?.branch ? scopedPipesSnapshot : null
+  const c = scoped || pipesCache.get(repo)
+  if (repo && state.status?.oid && panelReturnArmedRepo === repo) root.append(
+    h('div', { class: 'history-bar' }, h('button', { class: 'btn sm', onClick: refreshScopedPipelines }, t('Refresh scoped Pipelines list')),
+      scoped && h('span', { class: 'dim', title: new Date(scoped.data.checkedAt).toISOString() },
+        `${t('Latest workflow runs snapshot')} · ${scoped.sha.slice(0, 8)} · ${new Date(scoped.data.checkedAt).toLocaleTimeString()}`)))
   if (!c?.data) {
-    if (c?.error && !pipesLoading) {
-      root.append(h('div', { class: 'empty' }, icon('pipeline', 28), h('div', null, c.error), h('div', { class: 'dim' }, t('Pipelines show for repositories on GitHub, GitLab or Bitbucket that your Git login can reach.')), h('button', { class: 'btn sm', style: { marginTop: '10px' }, onClick: () => (pipesCache.delete(repo), renderView({ force: true })) }, icon('refresh', 12), t('Try again'))))
-      return root
-    }
-    root.append(h('div', { class: 'skeleton-list' }, ...Array.from({ length: 6 }, () => h('div', { class: 'skeleton-row' }, h('span', { class: 'bar' })))))
+    root.append(h('div', { class: 'empty' }, icon('pipeline', 28), c?.error && h('div', null, c.error),
+      h('button', { class: 'btn sm pipes-refresh', disabled: !repo || pipesLoading?.repo === repo, onClick: (e) => ((e.currentTarget.disabled = true), refreshPipes(repo)) }, icon('refresh', 12), c?.error ? t('Try again') : t('Refresh pipelines'))))
     return root
   }
   const data = c.data
@@ -9647,7 +10073,7 @@ async function viewPipelinesTab() {
       list.append(
         h(
           'button',
-          { class: `pipe-row pr-${p.state}`, onClick: () => openPipelines({ branch: p.branch, openId: p.id }) },
+          { class: `pipe-row pr-${p.state}`, onClick: () => scoped ? openScopedPipelineDetails(p, data) : openPipelines({ branch: p.branch, openId: p.id }) },
           // status, with how long it took and when
           h('div', { class: 'pc-status' }, pipeBadge(p.state), h('div', { class: 'dim pc-time' }, p.duration != null && [icon('history', 10), dur(p.duration)]), h('div', { class: 'dim pc-time', title: new Date(p.at * 1000).toLocaleString(LANG) }, ago(p.finished || p.at))),
           // what it ran on: the commit's message, the pipeline number, what started it
@@ -9663,29 +10089,96 @@ async function viewPipelinesTab() {
       )
   }
   draw()
-  // runs still going: look again shortly while the tab is open
-  if (counts.running) pipesTimer = setTimeout(() => state.tab === 'pipelines' && !document.querySelector('.overlay, .sheet') && renderView({ force: true }), 15000)
+
   return root
+}
+
+function openScopedPipelineDetails(run, list) {
+  const { repo, workspaceRepoScope: scope, status } = state
+  const sha = list.sha
+  if (!repo || repo !== panelReturnArmedRepo || !sha || sha !== status?.oid || run.sha !== sha || !list.project) return
+  stopScopedPipelines()
+  const body = h('div', { class: 'pipes' })
+  const snapshot = h('div', { class: 'pipe-list', role: 'status' }, t('Refresh to read the selected workflow run and jobs.'))
+  openSheet(t('Scoped pipeline run details'), body)
+  const sheet = state.sheets.at(-1)
+  let owner = 0, timer, session
+  const stop = sheet.stopScopedAutomation = () => {
+    owner++
+    clearTimeout(timer)
+    if (session) request('pipelineDetails.autoStop', session).catch(() => {})
+    session = null
+  }
+  const active = (generation) => generation === owner && state.sheets.at(-1) === sheet && body.isConnected && state.repo === repo &&
+    state.workspaceRepoScope === scope && state.status?.oid === sha && state.status?.branch === status.branch && state.tab === 'pipelines' && isShown() && document.hasFocus()
+  const update = (data) => {
+    if (!data || data.sha !== sha || data.runId !== run.id || data.project !== list.project) return false
+    clear(snapshot).append(h('p', { class: 'dim', title: new Date(data.checkedAt).toISOString() },
+      `${t('Run and jobs snapshot')} · ${new Date(data.checkedAt).toLocaleTimeString()}`), h('div', null, pipeBadge(data.state), ' ', data.name),
+      ...data.jobs.map((job) => h('div', { class: 'pipe-job' }, pipeBadge(job.state), job.name, h('span', { class: 'dim' }, dur(job.duration)))),
+      ...(!data.jobs.length ? [h('p', { class: 'dim' }, t('No jobs'))] : []))
+    return true
+  }
+  const refresh = h('button', { class: 'btn sm', onClick: async () => {
+    if (!active(owner)) return
+    stop()
+    const generation = owner
+    refresh.disabled = true
+    try {
+      const { automation, ...data } = await request('pipelineDetails.refresh', { repo, panel: panelReturnScope, oid: sha, runId: run.id, expectedProject: list.project }, 120000)
+      const nextSession = automation && { repo, panel: panelReturnScope, ticket: automation.ticket }
+      if (!active(generation) || !update(data)) {
+        if (nextSession) request('pipelineDetails.autoStop', nextSession).catch(() => {})
+        return
+      }
+      if (!nextSession) return
+      session = nextSession
+      const schedule = (delay) => {
+        if (!Number.isInteger(delay) || delay < 1 || delay > 3_600_000) return stop()
+        timer = setTimeout(async () => {
+          if (session !== nextSession) return
+          if (!active(generation)) return stop()
+          const next = await request('pipelineDetails.autoRead', nextSession, 120000).catch(() => null)
+          if (session !== nextSession) return
+          if (!active(generation) || !next || (next.data && !update(next.data))) return stop()
+          schedule(next.delayMs)
+        }, delay)
+      }
+      schedule(automation.delayMs)
+    } catch (e) {
+      if (active(generation)) toast(e.message, 'error')
+    } finally { refresh.disabled = false }
+  } }, t('Refresh scoped run details'))
+  body.append(h('div', { class: 'history-bar' }, h('b', null, run.name), h('span', { class: 'dim' }, `#${run.id} · ${sha.slice(0, 8)}`),
+    refresh, h('button', { class: 'btn sm', onClick: () => {
+      stop()
+      closeSheet()
+      return openPipelines({ sha, openId: run.id })
+    } }, t('Open manual pipeline controls'))), snapshot)
 }
 
 /** Open the pipeline sheet: the list for the branch, or straight into one pipeline. */
 async function openPipelines({ branch, sha, openId } = {}) {
+  const repo = state.repo
+  if (!repo) return
   const body = h('div', { class: 'pipes' }, h('div', { class: 'inline-skeleton' }, h('span'), h('span'), h('span')))
   openSheet(t('Pipelines · {branch}', { branch: branch || state.status?.branch || 'HEAD' }), body)
   const sheet = state.sheets[state.sheets.length - 1]
   sheet.el.classList.add('wide-sheet')
   placeSheet(sheet.el)
   let timer = null
-  const alive = () => state.sheets.includes(sheet) && document.body.contains(sheet.el)
+  const alive = () => state.repo === repo && state.sheets.includes(sheet) && document.body.contains(sheet.el)
+  const pipelineRequest = (op, args) => request('git', { op, repo, args }, NET_OPS.has(op) ? 120000 : 30000)
   const later = (fn, ms) => {
     clearTimeout(timer)
     timer = setTimeout(() => alive() && fn(), ms)
   }
 
   async function showList() {
+    if (!alive()) return
     let data
     try {
-      data = await call('pipelines', { branch, sha })
+      data = await pipelineRequest('pipelines', { branch, sha })
     } catch (e) {
       return append(clear(body), [h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message))])
     }
@@ -9714,27 +10207,29 @@ async function openPipelines({ branch, sha, openId } = {}) {
           )
         : h('div', { class: 'empty' }, icon('commit', 28), h('div', null, t('No pipelines for this branch yet')))
     ])
-    if (data.items.some((p) => p.state === 'running' || p.state === 'pending')) later(showList, 10000)
+
   }
 
   async function showPipeline(p, data) {
+    if (!alive()) return
     append(clear(body), [h('div', { class: 'inline-skeleton' }, h('span'), h('span'), h('span'))])
     let jobs
     try {
-      jobs = await call('pipelineJobs', { id: p.id })
+      jobs = await pipelineRequest('pipelineJobs', { id: p.id })
     } catch (e) {
       return append(clear(body), [h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message))])
     }
     if (!alive()) return
     // every action shows it is working on its own button, then reloads the pipeline
     const act = async (action, label, extra = {}, btn) => {
+      if (!alive()) return
       const was = btn ? [...btn.childNodes] : null
       if (btn) {
         btn.disabled = true
         append(clear(btn), [h('span', { class: 'spinner' }), t('Sending…')])
       }
       try {
-        await call('pipelineAct', { id: p.id, action, ...extra })
+        await pipelineRequest('pipelineAct', { id: p.id, action, ...extra })
         toast(t('{action}. The pipeline updates here as it runs.', { action: label }))
         p = { ...p, state: action === 'cancel' ? 'canceled' : 'pending' }
         later(() => showPipeline(p, data), 1200)
@@ -9760,6 +10255,7 @@ async function openPipelines({ branch, sha, openId } = {}) {
         h('b', null, p.name),
         h('span', { class: 'dim' }, [p.sha?.slice(0, 7), dur(p.duration)].filter(Boolean).join(' · ')),
         h('span', { class: 'grow' }),
+        h('button', { class: 'btn sm', onClick: () => showPipeline(p, data) }, icon('refresh', 12), t('Refresh')),
         failed.length > 0 && data.caps?.retryFailed !== false && h('button', { class: 'btn sm', onClick: (e) => act('retryFailed', t('Retrying the failed jobs'), {}, e.currentTarget) }, icon('refresh', 12), t('Retry failed')),
         !running && h('button', { class: 'btn sm', onClick: (e) => act('retry', t('Pipeline restarted'), {}, e.currentTarget) }, icon('refresh', 12), t('Retry all')),
         running && h('button', { class: 'btn sm danger', onClick: async (e) => (await confirmBox(t('Cancel pipeline {name}?', { name: p.name }), t('Running jobs are stopped.'), t('Cancel pipeline'), true)) && act('cancel', t('Pipeline canceled'), {}, e.currentTarget) }, icon('x', 12), t('Cancel')),
@@ -9798,14 +10294,15 @@ async function openPipelines({ branch, sha, openId } = {}) {
       ),
       !jobs.length && h('div', { class: 'empty' }, t('No jobs'))
     ])
-    if (running) later(() => showPipeline(p, data), 10000)
+
   }
 
   async function showLog(p, j, data) {
+    if (!alive()) return
     append(clear(body), [h('div', { class: 'inline-skeleton' }, h('span'), h('span'), h('span'))])
     let r
     try {
-      r = await call('jobLog', { id: j.id })
+      r = await pipelineRequest('jobLog', { id: j.id })
     } catch (e) {
       return append(clear(body), [h('div', { class: 'history-bar' }, h('button', { class: 'btn sm', onClick: () => showPipeline(p, data) }, icon('left', 12), p.name), h('span', { class: 'grow' }), j.url && h('button', { class: 'btn sm pipe-log-open', onClick: () => openLink(j.url) }, icon('open', 12), t('Open in browser'))), h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message))])
     }
@@ -9882,9 +10379,9 @@ async function openPipelines({ branch, sha, openId } = {}) {
         icon('right', 12),
         pipeBadge(j.state),
         h('b', null, j.name),
-        live && h('span', { class: 'pl-live' }, h('i'), t('live')),
         h('span', { class: 'grow' }),
-        j.state === 'failed' && data.caps?.retryJob !== false && h('button', { class: 'btn sm', onClick: async (e) => { const b = e.currentTarget; b.disabled = true; append(clear(b), [h('span', { class: 'spinner' }), t('Sending…')]); try { await call('pipelineAct', { id: p.id, action: 'retryJob', job: j.id }); toast(t('Retrying {name}', { name: j.name })); later(() => showPipeline({ ...p, state: 'pending' }, data), 1200) } catch (err) { toast(err.message, 'error'); b.disabled = false; append(clear(b), [icon('refresh', 12), t('Retry job')]) } } }, icon('refresh', 12), t('Retry job')),
+        h('button', { class: 'btn sm', onClick: () => showLog(p, j, data) }, icon('refresh', 12), t('Refresh log')),
+        j.state === 'failed' && data.caps?.retryJob !== false && h('button', { class: 'btn sm', onClick: async (e) => { if (!alive()) return; const b = e.currentTarget; b.disabled = true; append(clear(b), [h('span', { class: 'spinner' }), t('Sending…')]); try { await pipelineRequest('pipelineAct', { id: p.id, action: 'retryJob', job: j.id }); toast(t('Retrying {name}', { name: j.name })); later(() => showPipeline({ ...p, state: 'pending' }, data), 1200) } catch (err) { toast(err.message, 'error'); b.disabled = false; append(clear(b), [icon('refresh', 12), t('Retry job')]) } } }, icon('refresh', 12), t('Retry job')),
         false && h('button', { class: 'btn sm', title: t('Jump to the first error line'), onClick: () => pre.querySelector('.pl.bad')?.scrollIntoView({ block: 'center' }) }, icon('alert', 12), errors > 1 ? t('{n} error lines', { n: errors }) : t('{n} error line', { n: errors })),
         h('button', { class: 'btn sm', onClick: () => copy(r.log).then(() => toast(t('Log copied'))) }, icon('copy', 12), t('Copy log')),
         h('button', { class: 'btn sm', onClick: () => openLink(j.url) }, icon('open', 12), t('Open'))
@@ -9904,61 +10401,83 @@ async function openPipelines({ branch, sha, openId } = {}) {
       pre
     ])
     if (store.get('pipeOnlyErrors', false) && errors) (onlyErr.checked = true), pre.classList.add('only-bad')
-    // a running job: follow its log (stays at the bottom unless scrolled up)
-    if (live) {
-      const stick = () => pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 40
-      later(async () => {
-        const wasBottom = stick()
-        const keep = pre.scrollTop
-        await showLog(p, { ...j }, data)
-        const np = body.querySelector('.pipe-log')
-        if (np && !wasBottom) np.scrollTop = keep
-      }, 5000)
-    }
+
     // show where it went wrong: the first error line, else the end
     requestAnimationFrame(() => (firstBad >= 0 && !live ? goErr(1) : (pre.scrollTop = pre.scrollHeight)))
   }
 
-  showList()
+  await showList()
 }
 
 function ciBadge() {
-  const ci = state.ci
-  if (!ci || !ci.state || ci.sha !== state.status?.oid) return null
+  const ci = state.ciSummary || state.ci
+  if (!ci || ci.repo !== state.repo || ci.scope !== state.workspaceRepoScope || ci.sha !== state.status?.oid) return null
+  if (ci.checkedAt) return h('span', { class: 'dim', title: new Date(ci.checkedAt).toISOString() },
+    `${{ passed: t('CI passed'), failed: t('CI failed'), running: t('CI running'), canceled: t('CI canceled') }[ci.state] || t('No CI results')} · ${t('Scoped CI snapshot')} · ${new Date(ci.checkedAt).toLocaleTimeString()}`)
+  if (!ci.state) return null
   const label = { passed: t('CI passed'), failed: t('CI failed'), running: t('CI running'), canceled: t('CI canceled') }[ci.state]
   return h('button', { class: `ci ci-${ci.state}`, title: t('{status} for {sha}. Click to see the pipeline.', { status: label, sha: ci.sha.slice(0, 7) }), onClick: () => openPipelines({ sha: ci.sha }) }, ciIcon(ci.state), label)
 }
 let ciLoading = false
-async function loadCi() {
+let ciSummarySession = null, ciSummaryTimer = null, ciSummaryGeneration = 0
+function stopCiSummary() {
+  ciSummaryGeneration++
+  clearTimeout(ciSummaryTimer)
+  ciSummaryTimer = null
+  if (ciSummarySession) request('ciSummary.autoStop', ciSummarySession).catch(() => {})
+  ciSummarySession = null
+}
+async function loadCi(mode) {
   if (ciLoading || !state.repo || !state.status?.oid || !isShown()) return
-  if (state.ci?.sha === state.status.oid && Date.now() - state.ci.at < (state.ci.state === 'running' ? 30000 : 120000)) return
+  const scoped = mode === 'scoped'
+  if (scoped && (panelReturnArmedRepo !== state.repo || !document.hasFocus())) return
+  stopCiSummary()
   ciLoading = true
   const repo = state.repo
+  const oid = state.status.oid
+  const scope = state.workspaceRepoScope
+  const owner = ciSummaryGeneration
+  const sameCommit = () => repo === state.repo && oid === state.status?.oid && scope === state.workspaceRepoScope
+  const active = () => owner === ciSummaryGeneration && sameCommit() && isShown() && document.hasFocus()
   try {
-    const r = await request('git', { op: 'ciStatus', repo, args: {} }, 40000)
-    if (repo !== state.repo) return
-    state.ci = { ...r, at: Date.now() }
+    const { automation, ...data } = scoped ? await request('ciSummary.refresh', { repo, oid, panel: panelReturnScope }, 120000)
+      : await request('git', { op: 'ciStatus', repo, args: {} }, 40000)
+    const session = automation && { repo, panel: panelReturnScope, ticket: automation.ticket }
+    if (scoped ? !active() : !sameCommit()) {
+      if (session) request('ciSummary.autoStop', session).catch(() => {})
+      return
+    }
+    if (scoped) state.ciSummary = { ...data, repo, scope }
+    else {
+      state.ciSummary = null
+      state.ci = { ...data, repo, scope }
+    }
     renderHeader()
-  } catch {
+    if (!session) return
+    ciSummarySession = session
+    const schedule = (delay) => {
+      if (!Number.isInteger(delay) || delay < 1 || delay > 3_600_000) return stopCiSummary()
+      ciSummaryTimer = setTimeout(async () => {
+        if (ciSummarySession !== session) return
+        if (!active()) return stopCiSummary()
+        const next = await request('ciSummary.autoRead', session, 120000).catch(() => null)
+        if (ciSummarySession !== session) return
+        if (!active() || !next) return stopCiSummary()
+        if (next.data?.sha === oid) {
+          state.ciSummary = { ...next.data, repo, scope }
+          renderHeader()
+        }
+        schedule(next.delayMs)
+      }, delay)
+    }
+    schedule(automation.delayMs)
+  } catch (e) {
+    toast(e.message, 'error')
   } finally {
     ciLoading = false
   }
 }
-setInterval(loadCi, 15000)
-// The Review & MR count: fetched in the background (soon after opening, on a repo switch, then every
-// 3 minutes) so the tab shows how many wait for you without opening it.
-let reviewsPolledFor = null
-function pollReviews() {
-  if (!state.repo || !isShown() || reviewsLoading) return
-  const fresh = state.reviews && state.reviews.repo === state.repo && Date.now() - state.reviews.at < 170000
-  if (fresh && reviewsPolledFor === state.repo) return
-  reviewsPolledFor = state.repo
-  loadReviews(true)
-    .then(() => state.tab === 'reviews' && renderView({ force: true }))
-    .catch(() => {})
-}
-setTimeout(pollReviews, 4000)
-setInterval(() => ((reviewsPolledFor = state.reviews?.repo === state.repo && Date.now() - (state.reviews?.at || 0) < 170000 ? state.repo : null), pollReviews()), 15000)
+
 
 async function undoLast() {
   let u
@@ -10656,8 +11175,6 @@ if (hasOrca) {
   try {
     // shown now: at once; hidden (another tab in front, Orca brings this one up next): when it shows
     window.orca.plugin?.on?.('ui.show', (ui = {}) => (isShown() ? applyUi(ui) : (queuedUi = ui)))
-    // the status bar's ↻ checked MR / PR now: an open MR / PR tab reads the new list
-    window.orca.plugin?.on?.('reviews.changed', () => state.tab === 'reviews' && loadReviews(true, true).then(() => renderView({ force: true }), () => {}))
   } catch {}
   setTimeout(() => request('ui.pending', {}).then((p) => p && applyUi(p), () => {}), 800)
 }
@@ -10725,41 +11242,153 @@ document.addEventListener('contextmenu', (e) => {
   menuPoint = null
 })
 
-if (hasOrca) {
-  try {
-    window.orca.on('workspace.changed', () => followFocus())
-  } catch {}
+
+let panelReturnScope = null
+let panelReturnHead = null
+let panelReturnGeneration = 0
+let panelReturnArmedRepo = null
+let panelMetadataSession = null, cancelPanelMetadataPoll = null, panelMetadataGeneration = 0, panelMetadataSnapshot = null
+
+function stopPanelMetadata() {
+  panelMetadataGeneration++
+  cancelPanelMetadataPoll?.()
+  cancelPanelMetadataPoll = null
+  if (panelMetadataSession) request('panelStatus.autoStop', panelMetadataSession).catch(() => {})
+  panelMetadataSession = null
 }
-let following = false
-async function followFocus() {
-  // A confirm or menu is about this repository, and so is a running operation: switching now
-  // would send the action to another one.
-  if (state.pinned || (IN_TAB && docRepo) || !isShown() || following || state.busy || document.querySelector('.overlay, .menu')) return
-  following = true
-  try {
-    await followFocusOnce()
-  } finally {
-    following = false
+async function armPanelMetadata(repo, scope) {
+  const owner = panelMetadataGeneration
+  const active = () => owner === panelMetadataGeneration && repo === state.repo && scope === state.workspaceRepoScope &&
+    panelReturnArmedRepo === repo && isShown() && document.hasFocus()
+  if (!active()) return
+  const automation = await request('panelStatus.arm', { repo, panel: panelReturnScope }).catch(() => null)
+  if (!automation) return
+  const session = { repo, panel: panelReturnScope, ticket: automation.ticket }
+  if (!active()) return request('panelStatus.autoStop', session).catch(() => {})
+  panelMetadataSession = session
+  cancelPanelMetadataPoll = scheduleScopedReads('panelStatus', session, automation.delayMs,
+    () => panelMetadataSession === session && active(), (snapshot) => {
+      if (!Array.isArray(snapshot?.markers) || !(snapshot.branch || snapshot.detached) || !snapshot.checkedAt) return false
+      panelMetadataSnapshot = snapshot
+      renderHeader()
+      return true
+    }, stopPanelMetadata)
+}
+
+function cancelPanelReturn() {
+  panelReturnGeneration++
+  if (panelReturnScope && panelReturnArmedRepo) request('panelReturn.cancel', { panel: panelReturnScope }).catch(() => {})
+}
+
+function disarmPanelReturn() {
+  stopPanelMetadata()
+  panelMetadataSnapshot = null
+  cancelPanelReturn()
+  panelReturnArmedRepo = null
+  panelReturnHead = null
+}
+
+async function armPanelReturn(repo, workspaceScope = state.workspaceRepoScope) {
+  if (!repo || !panelReturnScope) return
+  stopCiSummary()
+  stopScopedPipelines()
+  stopOverviewReads()
+  stopProjectReviewAutomation()
+  disarmPanelReturn()
+  const owner = panelReturnGeneration
+  const scope = workspaceScope ? { ticket: workspaceScope.ticket, relative: workspaceScope.relative } : undefined
+  const admitted = await request('panelReturn.admit', { repo, panel: panelReturnScope, scope, metadata: true }).catch(() => false)
+  if (admitted && state.repo === repo && state.workspaceRepoScope === workspaceScope && owner === panelReturnGeneration) {
+    panelReturnArmedRepo = repo
+    if (admitted.metadata === true) void armPanelMetadata(repo, workspaceScope)
+    renderHeader()
+    if (state.tab === 'repos') renderView({ force: true })
   }
 }
-async function followFocusOnce() {
-  const before = state.repo
-  await resolveRepo()
-  if (state.repo !== before) refreshAll()
+
+function installWorkspaceFollow() {
+  // Graph documents are owned by their opening scope, even when the sidebar follows focus.
+  if (!hasOrca || IN_TAB || !window.orca.plugin?.on) return
+  let timer, generation = 0, lastTicket
+  const cancel = () => { generation++; clearTimeout(timer) }
+  const receive = (edge) => {
+    if (!edge || typeof edge.ticket !== 'string' || edge.ticket === lastTicket) return
+    lastTicket = edge.ticket
+    cancel()
+    if (!Number.isInteger(edge.delay) || edge.delay < 100 || edge.delay > 5000) return
+    const owner = generation
+    const scope = state.workspaceRepoScope, followed = state.followedWorkspace, repo = state.repo, tab = state.tab
+    const from = scope?.workspaceId || followed?.id
+    const active = () => owner === generation && from === edge.from && state.repo === repo && state.tab === tab &&
+      state.workspaceRepoScope === scope && state.followedWorkspace === followed && isShown() && document.hasFocus() &&
+      !state.sheets.length && !state.busy && !working.size && !refreshing && !document.querySelector('.overlay, .menu, .combo-list')
+    if (!active()) return
+    timer = setTimeout(async () => {
+      if (!active()) return
+      const verified = await request('workspaceFollow.verify', { from: edge.from, to: edge.to, ticket: edge.ticket }).catch(() => null)
+      if (!active() || verified?.ticket !== edge.ticket || verified.from !== edge.from || verified.to !== edge.to || verified.delay !== edge.delay || verified.enabled !== edge.enabled) return
+      state.pinned = null
+      state.folder = null
+      setRepo(null)
+      state.followedWorkspace = { id: verified.to, enabled: verified.enabled }
+      renderHeader()
+      renderTabs()
+      renderFolderBar()
+      renderManualStart()
+    }, edge.delay)
+  }
+  try { window.orca.plugin.on('workspaceFollow.changed', receive) } catch { return }
+  window.addEventListener('blur', cancel)
+  window.addEventListener('pagehide', cancel)
+  document.addEventListener('visibilitychange', () => { if (!isShown()) cancel() })
 }
-// The Git Control tab tells the worker when it is shown or hidden, so switching to another workspace
-// while on Git Control brings that workspace's Git Control to the front. A hidden tab may only shrink
-// to nothing rather than become "hidden", so its size counts too.
-if (IN_TAB) {
+
+function installPanelReturn() {
+  panelReturnScope = globalThis.crypto?.randomUUID?.()
+  if (!panelReturnScope && globalThis.crypto?.getRandomValues) {
+    panelReturnScope = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
+  }
+  if (!panelReturnScope) return
+  let away = false
+  const leave = () => {
+    if (away) return
+    away = true
+    stopPanelMetadata()
+    cancelPanelReturn()
+    stopProjectReviewAutomation()
+    stopCiSummary()
+    stopScopedPipelines()
+    stopOverviewReads()
+    state.sheets.at(-1)?.stopScopedAutomation?.()
+  }
+  const enter = async () => {
+    if (!away || !isShown() || !document.hasFocus()) return
+    away = false
+    const repo = panelReturnArmedRepo
+    if (!repo || state.repo !== repo) return
+    const owner = panelReturnGeneration
+    const snapshot = await request('panelReturn.read', { repo, panel: panelReturnScope }).catch(() => null)
+    if (!snapshot || owner !== panelReturnGeneration || state.repo !== repo || !isShown() || !document.hasFocus()) return
+    panelReturnHead = snapshot
+    renderHeader()
+  }
+  const visibility = () => isShown() ? void enter() : leave()
+  document.addEventListener('visibilitychange', visibility)
+  window.addEventListener('blur', leave)
+  window.addEventListener('focus', enter)
+  window.addEventListener('pagehide', leave)
+  new ResizeObserver(visibility).observe(document.documentElement)
+}
+
+// Visibility is local bookkeeping, not permission to refresh or resolve the repository.
+function installGraphPresence() {
+  if (!IN_TAB) return
   let shown = null
   const report = () => {
     const now = document.visibilityState === 'visible' && window.innerWidth > 0 && window.innerHeight > 0
     if (now === shown) return
-    const wasHidden = shown === false
     shown = now
     request('graph.visible', { visible: now }).catch(() => {})
-    // back on screen after another project: one quiet check instead of polling while hidden
-    if (now && wasHidden) pollStatus(true)
     if (now && queuedUi) (applyUi(queuedUi), (queuedUi = null)) // asked for while it was hidden
   }
   document.addEventListener('visibilitychange', report)
@@ -10767,13 +11396,10 @@ if (IN_TAB) {
   window.addEventListener('pagehide', () => request('graph.visible', { visible: false }).catch(() => {}))
   report()
 }
-window.addEventListener('focus', () => (state.pinned ? pollStatus() : followFocus().then(pollStatus)))
-// workspace.changed may not fire for every switch, so also re-check the focused worktree now and then.
-setInterval(() => followFocus(), 5000)
-setInterval(pollStatus, 4000)
-// back from another panel (e.g. a push in Orca's own Git view): look for changes at once
-window.addEventListener('focus', () => pollStatus())
-document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && pollStatus())
+installGraphPresence()
+installPanelReturn()
+installWorkspaceFollow()
+
 /**
  * Light theme: Orca passes its colors as --orca-* variables, not a class. Read the background's
  * luminance and set html.light, again whenever Orca rewrites the variables (theme switch).
@@ -11096,7 +11722,7 @@ document.addEventListener('keydown', (e) => {
 // Pick up the language setting; a change since the last start reloads once in the new language.
 if (hasOrca) request('ui.language', {}, 10000).then((r) => r?.lang && applyLang(r.lang)).catch(() => {})
 
-;(async () => {
+async function mountPanel() {
   // opened from the status bar (MR/PR, Overview): asked before anything is drawn, so the tab opens
   // straight on it instead of showing the tab used last first
   let pending = null
@@ -11107,17 +11733,32 @@ if (hasOrca) request('ui.language', {}, 10000).then((r) => r?.lang && applyLang(
     } catch {}
     pending = ui
   }
-  const start = state.pinned || (IN_TAB ? docRepo : store.get('lastRepo', null))
+  const start = state.pinned || (IN_TAB ? docRepo : null)
   if (start) {
     setRepo(start)
     if (pending?.tab && TABS.some(([id]) => id === pending.tab)) state.tab = pending.tab
     if (pending?.overview) state.tab = 'repos'
     // kept as this repository's tab, so restoring it later does not go back to the one before
     if (pending?.tab || pending?.overview) viewMem.set({ tab: state.tab, scroll: 0, scrollTab: state.tab, open: null })
-    if (state.status) renderAll()
   }
-  refreshAll(true)
-})()
+  renderHeader()
+  renderTabs()
+  renderFolderBar()
+  renderManualStart()
+}
+void mountPanel()
+
+function renderManualStart() {
+  append(clear($('#main')), [h('div', { class: 'empty' }, icon('branch', 28),
+    h('div', null, state.followedWorkspace ? (state.followedWorkspace.enabled ? t('Workspace changed. Select a repository to continue.') : t('Follow is off here. Select a repository manually.')) :
+      state.repo ? t('Refresh to read the selected repository') : t('Choose a repository or refresh to resolve the current workspace')),
+    state.followedWorkspace && h('div', { class: 'dim mono' }, state.followedWorkspace.id),
+    state.workspaceRepoScope && h('div', { class: 'dim mono' }, `${state.workspaceRepoScope.root} · ${state.workspaceRepoScope.workspaceId}`),
+    h('div', { class: 'empty-actions' },
+      h('button', { class: 'btn sm', onClick: chooseWorkspaceRepository }, icon('folder', 12), t('Find workspace repositories')),
+      h('button', { class: 'btn sm', onClick: (e) => repoMenu(e.currentTarget) }, icon('branch', 12), t('Choose repository')),
+      h('button', { class: 'btn sm', onClick: manualRefresh }, icon('refresh', 12), t('Refresh'))))])
+}
 
 </script>
   </body>

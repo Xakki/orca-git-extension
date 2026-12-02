@@ -1,7 +1,15 @@
 // Git Control worker: runs git for the panel. No dependencies, plain Node.
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { installBranchStatus } from './branch-status.mjs'
+import { installPanelReturnRefresh } from './panel-return-refresh.mjs'
+import { installAutomationPreferences } from './automation-preferences.mjs'
+import { installWorkspaceFollow } from './workspace-follow.mjs'
+import { installAccountInbox } from './account-inbox.mjs'
+import { installProjectReviewAutomation, installScopedReadAutomation } from './project-reviews-automation.mjs'
+import { installWorkspaceRepositories } from './workspace-repositories.mjs'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { realpath } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { collect as collectProc, commandLine, currentHost, fsx, hostKey, hpath, inRepo, isLocator, locator, onHost, parseLocator, remote, findRepos, setDestinationResolver, sshDestination, sshConfigAlias, sshConfigAliases, sshResolve, toLocator } from './hosts.mjs'
@@ -299,7 +307,7 @@ async function scanState() {
   if (!scans) {
     scans = new Map()
     const saved = (await storageGet(SCANS_KEY)) || {}
-    for (const [id, v] of Object.entries(saved)) if (v && Array.isArray(v.dirs)) scans.set(id, { at: +v.at || 0, dirs: v.dirs.map(String), error: v.error || null })
+    for (const [id, v] of Object.entries(saved)) if (v && Array.isArray(v.dirs)) scans.set(id, { at: +v.at || 0, dirs: v.dirs.map(String), error: v.error || null, label: typeof v.label === 'string' ? v.label : id })
   }
   return scans
 }
@@ -308,7 +316,7 @@ function saveScans() {
   clearTimeout(saveScansTimer)
   saveScansTimer = setTimeout(() => {
     const out = {}
-    for (const [id, v] of scans) out[id] = { at: v.at, dirs: v.dirs.slice(0, 2000), error: v.error }
+    for (const [id, v] of scans) out[id] = { at: v.at, dirs: v.dirs.slice(0, 2000), error: v.error, label: v.label || id }
     storageSet(SCANS_KEY, out).catch(() => {})
   }, 500)
   saveScansTimer.unref?.()
@@ -349,26 +357,47 @@ async function scanServer(server, { force = false } = {}) {
       (e) => ({ at: Date.now(), dirs: cur?.dirs || [], error: e.message })
     )
     .then((r) => {
+      r.label = server.label
       state.set(server.id, r)
       saveScans()
       return r
     })
-  state.set(server.id, { ...(cur || { dirs: [] }), running })
+  state.set(server.id, { ...(cur || { dirs: [] }), label: server.label, running })
   return running
 }
 
-/** The repositories found on the servers that are not hidden, named by locator. */
+function cachedServerProjects(servers, state) {
+  const repos = []
+  for (const x of servers) {
+    if (x.hidden) continue
+    for (const dir of state.get(x.id)?.dirs || [])
+      repos.push({ id: `server:${locator(x.id, dir)}`, kind: 'folder', name: path.posix.basename(dir), repoName: path.posix.basename(dir), path: locator(x.id, dir), branch: null, host: x.id, hostLabel: x.label, discovered: true })
+  }
+  return { servers, repos }
+}
+
+/** Read private storage and existing in-process scan state; never enumerate hosts or start scans. */
+async function serverReposCached() {
+  const [cfg, state] = await Promise.all([serverConfig(), scanState()])
+  const manual = new Set(cfg.manual)
+  const servers = [...new Set([...manual, ...state.keys()])].filter((id) => manual.has(id) || !OWNED_TARGET.test(id)).map((id) => {
+    const scan = state.get(id)
+    const pref = cfg.prefs[id] || {}
+    return { id, label: scan?.label || id, source: manual.has(id) ? 'manual' : 'orca',
+      roots: Array.isArray(pref.roots) && pref.roots.length ? pref.roots : DEFAULT_ROOTS,
+      hidden: !!pref.hidden, scanning: !!scan?.running, scannedAt: scan?.at || null,
+      repoCount: scan?.dirs?.length ?? null, error: scan?.error || null }
+  })
+  return cachedServerProjects(servers, state)
+}
+
+/** Explicit discovery for configured servers. */
 async function serverRepos({ refresh = false, wait = 1500 } = {}) {
   const servers = (await serverList()).filter((x) => !x.hidden)
   const all = Promise.all(servers.map((x) => scanServer(x, { force: refresh })))
   // answer with what is known; a scan that takes longer reports back on the next call
   await Promise.race([all, new Promise((res) => setTimeout(res, wait).unref?.())])
-  const state = await scanState()
-  const repos = []
-  for (const x of servers)
-    for (const dir of state.get(x.id)?.dirs || [])
-      repos.push({ id: `server:${locator(x.id, dir)}`, kind: 'folder', name: path.posix.basename(dir), repoName: path.posix.basename(dir), path: locator(x.id, dir), branch: null, host: x.id, hostLabel: x.label, discovered: true })
-  return { servers: await serverList(), repos }
+  return cachedServerProjects(await serverList(), await scanState())
 }
 
 async function serverUpdate(id, change) {
@@ -1330,15 +1359,25 @@ const authStyle = new Map() // GitLab host → 'pat' | 'bearer': how its token i
 const bbHold = new Map() // Bitbucket host → when its rate limit lifts (ms)
 
 /** Call the GitHub/GitLab REST API with the saved Git login. Resolves the JSON (or text with `raw`). */
-async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total } = {}) {
+async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total, strictGithubProject = false, projectGate, githubReadLabel = 'project PRs' } = {}) {
   // Bitbucket said "too many requests": every call waits until it lifts instead of making it worse
   const hold = bbHold.get(where.host)
   if (hold && hold > Date.now()) throw Object.assign(new GitError(`${where.host} rate limit reached (HTTP 429); it lifts at ${new Date(hold).toLocaleTimeString()}`), { status: 429, resetAt: hold })
-  const cred = await gitCredential(where, cwd)
-  if (!cred) throw new GitError(`There is no saved Git login for ${where.host}`)
+  if (projectGate?.allowed && !(await projectGate.allowed())) throw new GitError(`Automation for ${githubReadLabel} is no longer active`)
+  const cred = strictGithubProject
+    ? await runProc('gh', ['auth', 'token', '--hostname', 'github.com'], { timeout: 5000 }).then((result) => result.code === 0 && result.stdout.trim() ? { token: result.stdout.trim() } : null, () => null)
+    : await gitCredential(where, cwd)
+  if (!cred) throw new GitError(strictGithubProject ? `Sign in to github.com with the GitHub CLI to refresh ${githubReadLabel}` : `There is no saved Git login for ${where.host}`)
+  if (projectGate) {
+    const fingerprint = createHash('sha256').update(cred.token).digest('hex')
+    if (projectGate.credentialFingerprint && fingerprint !== projectGate.credentialFingerprint) throw new GitError(`GitHub login changed; refresh ${githubReadLabel} manually`)
+    if (projectGate.allowed && !(await projectGate.allowed())) throw new GitError(`Automation for ${githubReadLabel} is no longer active`)
+    projectGate.captureCredential?.(fingerprint)
+  }
   const send = (auth) =>
-    fetch(apiBase(where) + apiPath, {
+    fetch((strictGithubProject ? 'https://api.github.com' : apiBase(where)) + apiPath, {
       method,
+      redirect: strictGithubProject ? 'error' : 'follow',
       headers: {
         ...auth,
         Accept: accept || (where.kind === 'github' ? 'application/vnd.github+json' : 'application/json'),
@@ -1346,7 +1385,7 @@ async function forgeApi(where, method, apiPath, { body, accept, raw, cwd, total 
         ...(body ? { 'Content-Type': 'application/json' } : {})
       },
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(60_000)
+      signal: projectGate?.signal ? AbortSignal.any([projectGate.signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000)
     })
   let res
   try {
@@ -2222,6 +2261,54 @@ async function githubInbox(h, where, via, { page = 1, mergedOnly = false, merged
 }
 
 const withMore = (more, list) => Object.assign(list, { more })
+
+/** Local, exact project reads must not run the inbox's host/account discovery. */
+async function selectLocalGithubProject(repo, label) {
+  if (typeof repo !== 'string' || isLocator(repo) || !path.isAbsolute(repo) || /^[\\/]{2}/.test(repo)) throw new GitError(`Select a local Git repository to read ${label}`)
+  const dir = await realpath(repo).catch(() => null)
+  if (!dir) throw new GitError('The selected repository is unavailable')
+  const localGit = (args, okCodes = [0]) => onHost(null, () => gitOnce(dir, args, { timeout: 5000, okCodes }))
+  const oneLine = (output) => output.replace(/\r?\n$/, '')
+  const top = oneLine(await localGit(['rev-parse', '--show-toplevel']))
+  if (await realpath(top).catch(() => null) !== dir) throw new GitError(`Select the repository root to read ${label}`)
+  const branch = oneLine(await localGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], [0, 1]))
+  const upstream = branch ? await localGit(['config', '--null', '--get-all', `branch.${branch}.remote`], [0, 1]) : ''
+  const remotes = upstream ? upstream.split('\0').slice(0, -1) : ['origin']
+  const remote = remotes.length === 1 ? remotes[0] : ''
+  if (!/^[\w][\w./-]*$/.test(remote)) throw new GitError('The selected branch has no unambiguous upstream remote')
+  const url = oneLine(await localGit(['remote', 'get-url', '--all', remote], [0, 2, 128]))
+  const match = /^(?:(?:https:\/\/|ssh:\/\/git@)github\.com\/|git@github\.com:)([a-z0-9][a-z0-9-]{0,38})\/([a-z0-9_.-]{1,104})\/?$/i.exec(url)
+  const name = match?.[2].replace(/\.git$/i, '')
+  if (!name || name === '.' || name === '..' || name.length > 100) throw new GitError(label === 'project PRs' ? 'Project PR reads currently support only an exact GitHub.com upstream or origin. Use Account inbox explicitly for other providers.' : 'Scoped CI summary requires an exact GitHub.com upstream or origin')
+  return `${match[1]}/${name}`.toLowerCase()
+}
+
+async function localHeadOid(repo) {
+  const oid = (await onHost(null, () => gitOnce(repo, ['rev-parse', '--verify', 'HEAD'], { timeout: 5000 }))).trim()
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid)) throw new GitError('No immutable local HEAD commit')
+  return oid
+}
+
+async function projectPullRequests({ repo, page = 1, mergedOnly = false, gate } = {}) {
+  if (!Number.isInteger(page) || page < 1 || page > 50) throw new GitError('Invalid project PR page')
+  const project = await selectLocalGithubProject(repo, 'project PRs')
+  return readProjectPullRequests(project, { page, mergedOnly, gate })
+}
+
+async function readProjectPullRequests(project, { page = 1, mergedOnly = false, gate } = {}) {
+  const endpoint = `/repos/${project}/pulls?state=${mergedOnly ? 'closed' : 'all'}&sort=updated&direction=desc&per_page=50&page=${page}`
+  const raw = await forgeApi({ kind: 'github', host: 'github.com', hostname: 'github.com', protocol: 'https' }, 'GET', endpoint, { strictGithubProject: true, projectGate: gate })
+  if (!Array.isArray(raw)) throw new GitError('GitHub.com did not return this project’s pull requests')
+  const items = raw.slice(0, 50).filter((p) => typeof p?.base?.repo?.full_name === 'string' && p.base.repo.full_name.toLowerCase() === project && Number.isSafeInteger(p.number) && p.number > 0 && (!mergedOnly || p.merged_at)).map((p) => ({
+    provider: 'github', host: 'github.com', protocol: 'https', via: 'cli', repo: project, roles: ['repo'],
+    number: p.number, url: `https://github.com/${project}/pull/${p.number}`, title: String(p.title || ''),
+    state: p.merged_at ? 'merged' : p.state === 'closed' ? 'closed' : 'open', author: String(p.user?.login || ''),
+    updated: Date.parse(p.updated_at) / 1000 || 0, mergedAt: p.merged_at ? Date.parse(p.merged_at) / 1000 || null : null,
+    draft: !!p.draft, labels: Array.isArray(p.labels) ? p.labels.map((label) => label?.name).filter((label) => typeof label === 'string') : [],
+    source: p.head?.ref || '', target: p.base?.ref || '', noAssignee: Array.isArray(p.assignees) ? !p.assignees.length : undefined
+  }))
+  return { items, providers: [], errors: [], repoPath: project, repoHost: 'github.com', moreMerged: raw.length >= 50, mergedTotal: null }
+}
 const lastProjectLists = new Map() // host|list url → the last answer (used when one does not come)
 
 /** GET from the GitLab API through glab (cli) or the saved Git login (git); null when it fails. */
@@ -2967,7 +3054,7 @@ async function reposOverview(workspaces, scan, { servers = true } = {}) {
   for (const p of scanForRepos(roots)) if (!rows.has(key(p))) rows.set(key(p), { path: p, name: path.basename(p), workspace: '', main: true, source: 'scan' })
   // the projects found on the servers (Servers… in the repository menu): what is known now, no waiting
   if (servers)
-    for (const x of (await serverRepos({ wait: 0 }).catch(() => ({ repos: [] }))).repos)
+    for (const x of (await serverReposCached().catch(() => ({ repos: [] }))).repos)
       if (!rows.has(key(x.path))) rows.set(key(x.path), { path: x.path, name: x.name, workspace: '', main: true, source: 'server', ...onServer(x) })
   const list = [...rows.values()]
   // each row's git runs where the repo is: this computer or its server (the server's shared ssh connection)
@@ -3881,6 +3968,65 @@ async function githubCommitCi(w, via, sha, cwd) {
   if (!runs && !st) return undefined
   return rollup([...(runs?.check_runs || []).map((c) => c.conclusion || c.status), ...(st?.statuses || []).map((s) => s.state)])
 }
+function strictGithubCiGet(endpoint, gate, label = 'CI summary') {
+  return forgeApi({ kind: 'github', host: 'github.com', hostname: 'github.com', protocol: 'https' }, 'GET', endpoint,
+    { strictGithubProject: true, githubReadLabel: label, projectGate: gate })
+}
+
+async function localHeadRef(repo) {
+  return (await onHost(null, () => gitOnce(repo, ['symbolic-ref', '--quiet', 'HEAD'], { timeout: 5000, okCodes: [0, 1] }))).trim()
+}
+
+async function readGithubPipelineList({ project, sha }, gate) {
+  const raw = await strictGithubCiGet(`/repos/${project}/actions/runs?head_sha=${sha}&per_page=50`, gate, 'Pipelines list')
+  if (!Array.isArray(raw?.workflow_runs) || raw.workflow_runs.length > 50 || raw.workflow_runs.some((run) =>
+    run?.head_sha !== sha || String(run.repository?.full_name).toLowerCase() !== project || !Number.isSafeInteger(run.id) || run.id < 1)) {
+    throw new GitError('GitHub.com did not return this project’s Pipelines list for the selected commit')
+  }
+  return {
+    kind: 'github', host: 'github.com', web: `https://github.com/${project}/actions`, project, sha, checkedAt: Date.now(),
+    items: raw.workflow_runs.map((run) => ({
+      id: run.id, name: String(run.name || 'workflow'), title: String(run.display_title || ''),
+      state: PIPE_STATE(run.status, run.status === 'completed' ? run.conclusion : run.status),
+      branch: String(run.head_branch || ''), sha, event: String(run.event || ''), by: String(run.actor?.login || ''),
+      at: Date.parse(run.run_started_at || run.created_at) / 1000 || 0,
+      duration: run.status === 'completed' ? secs(run.run_started_at || run.created_at, run.updated_at) : null,
+      url: `https://github.com/${project}/actions/runs/${run.id}`
+    }))
+  }
+}
+
+async function readGithubPipelineDetails({ project, sha, runId }, gate) {
+  const base = `/repos/${project}/actions/runs/${runId}`
+  const label = 'Pipeline run details'
+  const run = await strictGithubCiGet(base, gate, label)
+  if (run?.id !== runId || run.head_sha !== sha || String(run.repository?.full_name).toLowerCase() !== project) {
+    throw new GitError('GitHub.com did not confirm the selected project, commit and workflow run')
+  }
+  const page = await strictGithubCiGet(`${base}/jobs?per_page=100`, gate, label)
+  if (!Array.isArray(page?.jobs) || page.jobs.length > 100 || !Number.isSafeInteger(page.total_count) || page.total_count !== page.jobs.length ||
+    page.jobs.some((job) => job?.run_id !== runId || job.head_sha !== sha || !Number.isSafeInteger(job.id) || job.id < 1)) {
+    throw new GitError('GitHub.com did not return a complete jobs snapshot for this workflow run')
+  }
+  return {
+    project, sha, runId, name: String(run.name || 'workflow'), checkedAt: Date.now(),
+    state: PIPE_STATE(run.status, run.status === 'completed' ? run.conclusion : run.status),
+    jobs: page.jobs.map((job) => ({ id: job.id, name: String(job.name || 'job'),
+      state: PIPE_STATE(job.status, job.status === 'completed' ? job.conclusion : job.status), duration: secs(job.started_at, job.completed_at) }))
+  }
+}
+
+async function readGithubCiSummary({ project, sha }, gate) {
+  const base = `/repos/${project}/commits/${sha}`
+  const status = await strictGithubCiGet(`${base}/status?per_page=1`, gate)
+  const checks = await strictGithubCiGet(`${base}/check-runs?filter=latest&per_page=100`, gate)
+  if (status?.sha !== sha || !Number.isSafeInteger(status.total_count) || status.total_count < 0 || !['pending', 'success', 'failure', 'error'].includes(status.state) ||
+      !Array.isArray(checks?.check_runs) || !Number.isSafeInteger(checks.total_count) || checks.total_count !== checks.check_runs.length ||
+      checks.check_runs.some((run) => run?.head_sha !== sha || !CI_STATE(run.conclusion || run.status))) throw new GitError('GitHub.com did not return a complete CI summary for this commit')
+  const state = rollup([...(status.total_count ? [status.state] : []), ...checks.check_runs.map((run) => run.conclusion || run.status)])
+  return { state, sha, url: `https://github.com/${project}/commit/${sha}/checks`, checkedAt: Date.now() }
+}
+
 async function ciStatus(repo, { ref = 'HEAD' } = {}) {
   const sha = (await git(repo, ['rev-parse', '--verify', '-q', req(ref, 'ref')], { okCodes: [0, 1] })).trim()
   if (!sha) return { state: null }
@@ -4707,7 +4853,8 @@ export default function activate(orca) {
   orca.panels.handle('repo.resolve', () => resolveFocused())
 
   // servers: list, add, change, remove, and the repositories found on them
-  orca.panels.handle('servers.repos', ({ refresh } = {}) => serverRepos({ refresh: !!refresh, wait: refresh ? 20_000 : 1500 }))
+  orca.panels.handle('servers.cached', () => serverReposCached())
+  orca.panels.handle('servers.repos', ({ refresh } = {}) => refresh === true ? serverRepos({ refresh: true, wait: 20_000 }) : serverReposCached())
   orca.panels.handle('servers.list', () => serverList())
   orca.panels.handle('servers.add', (input = {}) => serverAdd(input))
   orca.panels.handle('servers.update', async ({ id, roots, hidden } = {}) => {
@@ -4738,122 +4885,98 @@ export default function activate(orca) {
       return inRepo(repo, (p) => openGraphTab(p))
     }
   }
-  let lastBar = ''
-  let barBusy = false // a slow git must not pile up overlapping polls
-  async function updateStatusBar() {
-    if (barBusy || !orca.host.has('statusBar.update')) return false
-    barBusy = true
-    try {
-      return await updateStatusBarOnce()
-    } finally {
-      barBusy = false
-    }
+  async function readLocalBranch(workspaceId, stillFocused) {
+    if (!orca.host.has('workspace.list')) return null
+    const { workspaces } = await orca.host.call('workspace.list', {})
+    const matches = Array.isArray(workspaces) ? workspaces.filter((w) => w?.id === workspaceId) : []
+    const repo = matches[0]?.path
+    if (matches.length !== 1 || ![null, 'local'].includes(matches[0].hostId) || typeof repo !== 'string' || !path.isAbsolute(repo) || /^[\\/]{2}/.test(repo)) return null
+    if (!(await stillFocused())) return null
+    // Read HEAD only; full Git status may walk files or invoke repository-configured helpers.
+    const branch = (await onHost(null, () => gitOnce(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
+      timeout: 5000,
+      okCodes: [0, 1],
+      env: { GIT_DIR: path.join(repo, '.git'), GIT_WORK_TREE: repo }
+    }))).trim()
+    return branch || 'Git · detached'
   }
-  // The Git item never disappears: when the focused worktree cannot be told (no terminal yet, two
-  // workspaces with the same name) it reads just "Git"; when git is busy or slow (another tool holds
-  // the index) the last good text stays. Orca can drop items (window reload), so it is re-sent each minute.
-  let lastGood = null // { repo, item }
-  let lastSent = 0
-  async function updateStatusBarOnce() {
-    const plain = { id: 'branch', text: 'Git', tone: 'neutral', tooltip: 'Open Git Control', visible: true }
-    let item = plain
-    let focused = null
-    try {
-      focused = (await resolveFocused()).focused
-    } catch {}
-    if (focused) {
-      try {
-        const st = await inRepo(focused, (p) => status(p, { untracked: 'normal' })) // a count is enough: no walk into new folders
-        const parts = [st.branch || `detached ${(st.oid || '').slice(0, 7)}`]
-        if (st.ahead) parts.push(`↑${st.ahead}`)
-        if (st.behind) parts.push(`↓${st.behind}`)
-        if (st.files.length) parts.push(`• ${st.files.length}`)
-        const conflicts = st.files.some((f) => f.conflict)
-        item = {
-          ...plain,
-          text: parts.join(' '),
-          tone: conflicts || st.state ? 'warning' : 'neutral',
-          tooltip: `${path.posix.basename(String(st.toplevel).replace(/\\/g, '/'))}${st.state ? ` · ${st.state} in progress` : ''}
-Click to open Git Control`
-        }
-        lastGood = { repo: focused, item }
-      } catch {
-        if (lastGood?.repo === focused) item = lastGood.item
-      }
-    }
-    const key = JSON.stringify(item)
-    if (key === lastBar && Date.now() - lastSent < 60_000) return false
-    const changed = key !== lastBar
-    lastBar = key
-    lastSent = Date.now()
-    try {
-      await orca.host.call('statusBar.update', item)
-    } catch {}
-    return changed
-  }
-  // Poll every 4 s while things change; slow down to 15 s while nothing does.
-  let barDelay = 4000
-  let barTimer = null
-  const scheduleBar = () => {
-    clearTimeout(barTimer)
-    barTimer = setTimeout(async () => {
-      const changed = await updateStatusBar().catch(() => false)
-      barDelay = changed ? 4000 : Math.min(15_000, Math.round(barDelay * 1.5))
-      scheduleBar()
-    }, barDelay)
-  }
-  updateStatusBar()
-  scheduleBar()
-
-  // Orca keeps editor tabs per workspace, so the Git Control tab cannot follow the person from one
-  // workspace to the next. Instead, each workspace they switch to gets its own Git Control tab:
-  // - they were looking at Git Control when they switched: it opens and comes to the front;
-  // - they were on anything else (a file, a terminal): it opens in the background once per Orca
-  //   session, so their tab stays in front (closing it there is respected until Orca restarts).
-  const keepOpen = async () => {
-    try {
-      return (await orca.host.call('settings.get', {})).settings.keepGraphOpen === true
-    } catch {
-      return false
-    }
-  }
-  // Each Git Control tab reports when it is shown or hidden. Switching workspaces hides the old one a
-  // moment before Orca reports the switch, so "was on Git Control" also covers a tab hidden just now.
-  const SWITCH_WINDOW = 3000
-  let graphShown = false
-  let graphHiddenAt = 0
-  orca.panels.handle('graph.visible', ({ visible } = {}) => {
-    if (graphShown && !visible) graphHiddenAt = Date.now()
-    graphShown = !!visible
-    return { ok: true }
+  installAccountInbox(orca, handle, (endpoint, gate) => strictGithubCiGet(endpoint, gate, 'selected account inbox'))
+  const automationPreferences = installAutomationPreferences(orca, handle)
+  const workspaceFollowChanged = installWorkspaceFollow(orca, handle, automationPreferences.scope('workspaceFollow'))
+  const branchWorkspaceChanged = installBranchStatus(orca, readLocalBranch, automationPreferences.scope('branch'))
+  const workspaceRepositories = installWorkspaceRepositories(orca, handle)
+  const localPanel = installPanelReturnRefresh(orca, handle, {
+    mayAdmit: async (id) => (await panelStatus.mayAdmit(id)) || (await projectReviews.mayAdmit(id)) || (await overviewPr.mayAdmit(id)) || (await overviewCi.mayAdmit(id)) || (await overviewStatus.mayAdmit(id)) || (await ciSummary.mayAdmit(id)) || (await pipelineList.mayAdmit(id)) || (await pipelineDetails.mayAdmit(id)), revalidateSelection: workspaceRepositories.revalidateSelection,
+    preferences: automationPreferences.scope('returnHead'), mayArmMetadata: (id) => panelStatus.mayAdmit(id)
   })
-  const graphOpenedIn = new Set()
-  let lastFocused = null
-  let opening = Promise.resolve()
+  const scopedMetadata = (route, label) => installScopedReadAutomation(orca, handle, {
+    attest: localPanel.attestMetadata, route, preferences: automationPreferences.scope(route), commandPrefix: route,
+    label, requireCredential: false, pinTiming: true,
+    readProject: async (target, gate) => {
+      const snapshot = await target.read(gate.allowed)
+      if (!snapshot) throw new GitError('Local Git metadata snapshot unavailable')
+      return snapshot
+    }
+  })
+  const panelStatus = scopedMetadata('panelStatus', 'Panel Git metadata')
+  const overviewStatus = scopedMetadata('overviewStatus', 'Overview Git metadata')
+  handle('panelStatus.arm', async ({ repo, panel } = {}) => {
+    const captured = await panelStatus.capture(repo, panel)
+    return panelStatus.arm({ repo, panel, project: captured?.binding, captured })
+  })
+  handle('overviewStatus.refresh', async ({ repo, panel } = {}) => {
+    const binding = await localPanel.attestMetadata(repo, panel)
+    if (!binding) throw new GitError('Refresh Git in the selected workspace before reading Overview metadata')
+    const captured = await overviewStatus.capture(repo, panel)
+    const snapshot = await binding.read(async () => binding.current() && !!(await localPanel.attestMetadata(repo, panel)) && binding.current())
+    if (!snapshot) throw new GitError('Local Git metadata snapshot unavailable')
+    const automation = await overviewStatus.arm({ repo, panel, project: captured?.binding, captured })
+    return { ...snapshot, ...(automation && { automation }) }
+  })
+  const projectReviews = installProjectReviewAutomation(orca, handle, { attest: localPanel.attest, preferences: automationPreferences.scope('reviews'), readProject: (project, gate) => readProjectPullRequests(project, { gate }) })
+
+  const verifyOverviewRef = async (repo, { ref }) => (await localHeadRef(repo)) === ref
+  const overviewPr = installScopedReadAutomation(orca, handle, {
+    attest: localPanel.attest, route: 'overviewPr', preferences: automationPreferences.scope('overviewPr'), commandPrefix: 'overviewPr', label: 'Overview PR',
+    verifyTarget: verifyOverviewRef, readProject: async ({ project }, gate) => ({ ...await readProjectPullRequests(project, { gate }), checkedAt: Date.now() })
+  })
+  const ciSummary = installScopedReadAutomation(orca, handle, {
+    attest: localPanel.attest, route: 'ciSummary', preferences: automationPreferences.scope('ciSummary'), commandPrefix: 'ciSummary', label: 'CI summary',
+    verifyTarget: async (repo, { sha }) => (await localHeadOid(repo)) === sha,
+    readProject: readGithubCiSummary
+  })
+  const verifyScopedHead = async (repo, { sha, ref }) => (await localHeadOid(repo)) === sha && (await localHeadRef(repo)) === ref
+  const overviewCi = installScopedReadAutomation(orca, handle, {
+    attest: localPanel.attest, route: 'overviewCi', preferences: automationPreferences.scope('overviewCi'), commandPrefix: 'overviewCi', label: 'Overview CI',
+    verifyTarget: verifyScopedHead, readProject: readGithubCiSummary
+  })
+  const pipelineList = installScopedReadAutomation(orca, handle, {
+    attest: localPanel.attest, route: 'pipelineList', preferences: automationPreferences.scope('pipelines'), commandPrefix: 'pipelineList', label: 'Pipelines list',
+    verifyTarget: verifyScopedHead, readProject: readGithubPipelineList
+  })
+  const pipelineDetails = installScopedReadAutomation(orca, handle, {
+    attest: localPanel.attest, route: 'pipelineDetails', preferences: automationPreferences.scope('pipelineDetails'), commandPrefix: 'pipelineDetails', label: 'Pipeline run details',
+    verifyTarget: verifyScopedHead, readProject: readGithubPipelineDetails
+  })
+
+  // Keep the presence acknowledgement for existing panels, not a graph-reopen trigger.
+  orca.panels.handle('graph.visible', () => ({ ok: true }))
   // Older Orca builds have no worker events; the rest of the plugin works without them.
-  orca.events?.on?.('workspace.changed', () => {
-    forgetFocusCaches() // a new focus: look it up again, and update the status bar now
-    barDelay = 4000
-    updateStatusBar()
-    scheduleBar()
-    // Read before awaiting anything: the new workspace's own tab may report itself shown meanwhile.
-    const wasOnGraph = graphShown || Date.now() - graphHiddenAt < SWITCH_WINDOW
-    opening = opening.then(async () => {
-      if (!(await keepOpen())) return
-      const { focused } = await resolveFocused()
-      if (!focused) return
-      const key = focused.replace(/\\/g, '/').toLowerCase()
-      // The event also fires when terminals open or close; only a real switch counts.
-      const switched = lastFocused !== null && lastFocused !== key
-      lastFocused = key
-      if (switched && wasOnGraph) {
-        graphOpenedIn.add(key)
-        graphHiddenAt = 0
-        return inRepo(focused, (p) => openGraphTab(p, { focus: true })).catch((e) => orca.log(`Git Control tab not focused: ${e.message}`))
-      }
-      // Not on Git Control: leave the new project alone.
-    })
-    return opening
+  orca.events?.on?.('workspace.changed', (payload) => {
+    forgetFocusCaches()
+    automationPreferences.workspaceChanged(payload)
+    void branchWorkspaceChanged(payload)
+    localPanel.workspaceChanged(payload)
+    panelStatus.workspaceChanged(payload)
+    overviewStatus.workspaceChanged(payload)
+    projectReviews.workspaceChanged(payload)
+    overviewPr.workspaceChanged(payload)
+    overviewCi.workspaceChanged(payload)
+    ciSummary.workspaceChanged(payload)
+    pipelineList.workspaceChanged(payload)
+    pipelineDetails.workspaceChanged(payload)
+    workspaceRepositories.workspaceChanged(payload)
+    void workspaceFollowChanged(payload)
   })
 
   const agentSetting = async () => {
@@ -4896,6 +5019,55 @@ Click to open Git Control`
   orca.panels.handle('mr.people', async ({ repo, query } = {}) => mrPeople(req(repo, 'repo'), { query }))
   orca.panels.handle('mr.setup', async ({ repo, step } = {}) => mrSetup(orca, req(repo, 'repo'), { step }))
   orca.panels.handle('reviews.list', ({ repo, fresh } = {}) => reviewsList(orca, repo, { fresh }))
+  orca.panels.handle('reviews.inbox', ({ repo, fresh } = {}) => reviewsList(orca, repo, { fresh }))
+  const scopedCiRefresh = (automation, label, read, { pinRef = false, details = false } = {}) => async ({ repo, panel, oid, runId, expectedProject } = {}) => {
+    if (details && (!Number.isSafeInteger(runId) || runId < 1 || typeof expectedProject !== 'string')) throw new GitError('Select a scoped workflow run first')
+    const binding = await localPanel.attest(repo, panel)
+    if (!binding) throw new GitError('Refresh Git in the selected workspace before refreshing scoped CI')
+    const captured = await automation.capture(repo, panel)
+    const target = { sha: oid, ref: pinRef ? await localHeadRef(repo) : null }
+    const allowed = async () => await binding.verify() && (pinRef ? await verifyScopedHead(repo, target) : (await localHeadOid(repo)) === oid) &&
+      !!(await localPanel.attest(repo, panel)) && binding.current()
+    target.project = await selectLocalGithubProject(repo, label)
+    if (details && target.project !== expectedProject) throw new GitError('Selected GitHub project changed; refresh the scoped Pipelines list')
+    if (details) target.runId = runId
+    if (!(await allowed())) throw new GitError('Workspace or local HEAD changed; refresh Git first')
+    let credentialFingerprint
+    const account = await strictGithubCiGet('/user', {
+      allowed, captureCredential: (fingerprint) => { credentialFingerprint = fingerprint }
+    }, label)
+    if (!Number.isSafeInteger(account?.id) || account.id < 1) throw new GitError('Could not confirm the GitHub.com account')
+    const data = await read(target, { allowed, credentialFingerprint })
+    if (!(await allowed())) throw new GitError('Workspace or local HEAD changed; refresh Git first')
+    const session = await automation.arm({ repo, panel, project: target, credentialFingerprint, captured })
+    return session ? { ...data, automation: session } : data
+  }
+  handle('ciSummary.refresh', scopedCiRefresh(ciSummary, 'CI summary', readGithubCiSummary))
+  handle('overviewCi.refresh', scopedCiRefresh(overviewCi, 'Overview CI', readGithubCiSummary, { pinRef: true }))
+  handle('pipelineList.refresh', scopedCiRefresh(pipelineList, 'Pipelines list', readGithubPipelineList, { pinRef: true }))
+  handle('pipelineDetails.refresh', scopedCiRefresh(pipelineDetails, 'Pipeline run details', readGithubPipelineDetails, { pinRef: true, details: true }))
+  handle('overviewPr.refresh', async ({ repo, panel } = {}) => {
+    const binding = await localPanel.attest(repo, panel)
+    if (!binding) throw new GitError('Refresh Git in the selected workspace before refreshing Overview PRs')
+    const captured = await overviewPr.capture(repo, panel)
+    const target = { ref: await localHeadRef(repo), project: await selectLocalGithubProject(repo, 'Overview PRs') }
+    const allowed = async () => await binding.verify() && await verifyOverviewRef(repo, target) && !!(await localPanel.attest(repo, panel)) && binding.current()
+    let credentialFingerprint
+    const data = await readProjectPullRequests(target.project, { gate: { allowed, captureCredential: (fingerprint) => { credentialFingerprint = fingerprint } } })
+    if (!(await allowed())) throw new GitError('Selected Overview repository changed; refresh Git first')
+    const automation = await overviewPr.arm({ repo, panel, project: target, credentialFingerprint, captured })
+    return { ...data, checkedAt: Date.now(), ...(automation && { automation }) }
+  })
+  handle('reviews.project', async (input = {}) => {
+    const repo = input?.repo
+    const panel = input?.automationPanel
+    const captured = await projectReviews.capture(repo, panel)
+    let credentialFingerprint
+    const data = await projectPullRequests({ repo, gate: captured ? { captureCredential: (fingerprint) => { credentialFingerprint = fingerprint } } : undefined })
+    const automation = await projectReviews.arm({ repo, panel, project: data.repoPath, credentialFingerprint, captured })
+    return JSON.parse(JSON.stringify(automation ? { ...data, automation } : data))
+  })
+  handle('reviews.projectMoreMerged', async (input = {}) => JSON.parse(JSON.stringify(await projectPullRequests({ repo: input?.repo, page: input?.page, mergedOnly: true }))))
   // Show more under All: the next page of merged ones only
   orca.panels.handle('reviews.moreMerged', ({ repo, page } = {}) => reviewsList(orca, repo, { page, mergedOnly: true }))
   orca.panels.handle('ai.review', async (input = {}) => aiReview(input, AI[input.agent] ? input.agent : await agentSetting()))
@@ -4923,6 +5095,7 @@ Click to open Git Control`
 
   // Reviews in the status bar, and a desktop notification when a new request arrives.
   let pendingUi = null
+  const legacyInboxNotificationsEnabled = false
   let knownReviews = null
   let knownStates = null // url → { state, ci } at the last poll (for "pipeline passed", "merged")
   let reviewsBusy = false
@@ -4947,8 +5120,6 @@ Click to open Git Control`
         tooltip: barTip([...(waiting.length ? [`${waiting.length} waiting for you:`, ...waiting.map(line)] : ['Nothing waits for you']), `${openNow.length} open:`, ...openNow.filter((i) => !waiting.includes(i)).map(line)], 'Click to open MR / PR')
       }).catch((e) => {
         orca.log(`status bar: ${e.message}`)
-        // Orca refuses while it (re)starts the plugin: try again in a few seconds, not at the next poll
-        if (/consent|not enabled/i.test(e.message)) setTimeout(pollReviews, 10_000)
       })
       const urls = new Set(waiting.map((i) => i.url))
       // Notifications (desktop and Orca's phone app), all from this same list, no extra requests:
@@ -4957,7 +5128,7 @@ Click to open Git Control`
       const ref = (i) => `${i.repo.split('/').pop()} ${i.provider === 'github' ? '#' : '!'}${i.number}`
       const mineOrMe = (i) => i.roles.includes('mine') || (i.me && i.author === i.me) || i.roles.includes('review') || i.roles.includes('assigned')
       const now = new Map(items.map((i) => [i.url, { state: i.state, ci: i.ci || null }]))
-      if (knownReviews && knownStates && orca.host.has('notifications.show')) {
+      if (legacyInboxNotificationsEnabled && knownReviews && knownStates && orca.host.has('notifications.show')) {
         const out = []
         for (const i of waiting.filter((x) => !knownReviews.has(x.url))) out.push({ title: i.roles.includes('review') ? 'Review requested' : 'Assigned to you', body: `${ref(i)}: ${i.title}` })
         for (const i of items) {
@@ -4977,12 +5148,10 @@ Click to open Git Control`
       reviewsBusy = false
     }
   }
-  // every 3 minutes (tests: GITX_REVIEWS_POLL ms, starting at once)
-  const pollEvery = +process.env.GITX_REVIEWS_POLL || 3 * 60_000
-  setTimeout(pollReviews, process.env.GITX_REVIEWS_POLL ? 50 : 15_000)
-  setInterval(pollReviews, pollEvery)
+  // Broad provider discovery and legacy notifications must not be scheduled by the selected account inbox.
   // the status bar's ↻ beside MR/PR: ask GitHub and GitLab now, not at the next poll
   orca.commands.register('checkReviews', async () => {
+    if (reviewsBusy) return 'Merge and pull request check already in progress'
     listShared.clear()
     // Orca's status bar has no spinning icon: a spinner drawn with characters while it checks
     const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
@@ -4996,7 +5165,7 @@ Click to open Git Control`
       clearInterval(spinner)
     }
     orca.host.has('statusBar.update') && (await orca.host.call('statusBar.update', { id: 'reviews-check', text: '', tooltip: `Checked at ${new Date().toLocaleTimeString()}. Click to check again`, tone: 'neutral' }).catch(() => {}))
-    orca.panels.post?.('reviews.changed', {})
+    // The legacy event forces another fresh inbox fetch from an open Reviews panel.
     return 'Checked merge and pull requests'
   })
   orca.commands.register('openReviews', async () => {
@@ -5037,8 +5206,7 @@ Click to open Git Control`
       reposBusy = false
     }
   }
-  setTimeout(pollRepos, 5_000)
-  setInterval(pollRepos, 2 * 60_000)
+  // No automatic overview polling until its target and local-only policy are scoped.
   orca.commands.register('openRepos', async () => {
     pendingUi = { overview: true }
     orca.panels.post?.('ui.show', { overview: true })
