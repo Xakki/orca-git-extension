@@ -4097,12 +4097,24 @@ function pinRepo(p) {
    header
    ========================================================================= */
 async function chooseWorkspaceRepository() {
-  const body = h('div', null, h('p', { class: 'dim' }, t('Reading the focused local workspace folder…')))
+  const body = h('div', null, h('p', { class: 'dim' }, t('Checking the focused Orca workspace…')))
   openSheet(t('Find repositories in focused workspace'), body)
   const sheet = state.sheets.at(-1)
   try {
     const listing = await request('workspace.repos.scan', {}, 15000)
     if (!body.isConnected) return
+    if (['ssh-workspace', 'workspace-unidentified', 'local-scan-unavailable'].includes(listing.reason)) {
+      const message = listing.reason === 'ssh-workspace'
+        ? t('This is an Orca SSH workspace. Focused workspace discovery only scans local folders.')
+        : listing.error
+      clear(body).append(
+        h('p', { class: 'banner', role: 'status' }, message),
+        h('button', { class: 'btn sm', onClick: openSshWorkspace }, icon('server', 12), t('SSH workspace binding')),
+        h('p', { class: 'dim' }, t('Opening Servers only reads cached results. Rescan is separate and searches all visible configured servers. Found projects appear in the repository menu.')),
+        h('button', { class: 'btn sm', onClick: () => { if (body.isConnected && state.sheets.at(-1) === sheet) openServers() } }, icon('server', 12), t('Open Servers'))
+      )
+      return
+    }
     if (listing.error) throw new Error(listing.error)
     const rows = listing.repos.map((relative) => h('button', { class: 'btn sm', onClick: async (e) => {
       const button = e.currentTarget
@@ -4133,6 +4145,106 @@ async function chooseWorkspaceRepository() {
   }
 }
 
+async function openSshWorkspace() {
+  const body = h('div', null, h('p', { class: 'dim' }, t('Reading the saved SSH workspace binding…')))
+  openSheet(t('SSH workspace binding'), body)
+  const sheet = state.sheets.at(-1)
+  const active = () => body.isConnected && state.sheets.at(-1) === sheet
+  const initial = await request('sshWorkspace.read', {}).catch((error) => ({ error: error.message }))
+  if (active()) draw(initial)
+
+  function draw(snapshot) {
+    const binding = snapshot.binding
+    const revision = binding?.revision ?? null
+    const message = h('p', { class: 'banner', role: 'status' }, snapshot.error || '')
+    const results = h('div')
+    const fields = [
+      ['host', t('Exact SSH hostname or IP'), 'git.example.com'], ['account', t('SSH login'), 'git'],
+      ['port', t('SSH port'), '22'], ['root', t('Absolute Orca workspace root'), '/srv/projects/example'],
+      ['hostId', t('Orca SSH host ID (optional for manual use)'), 'ssh:…'],
+      ['nativeId', t('Native Orca workspace ID (optional)'), snapshot.focusedId || 'identity:…']
+    ]
+    const inputs = new Map()
+    let dirty = false
+    let busy = false
+    const rows = fields.map(([field, label, placeholder]) => {
+      const input = h('input', { type: 'text', placeholder, autocomplete: 'off', onInput: () => { dirty = true; scan.disabled = true; clear(results) } })
+      input.value = binding?.[field] ?? (field === 'port' ? '22' : '')
+      inputs.set(field, input)
+      return h('p', null, h('label', null, label, ' ', input))
+    })
+    const run = async (op, payload, receive, keepResults = false) => {
+      if (!active() || busy) return
+      busy = true
+      save.disabled = revoke.disabled = scan.disabled = true
+      for (const input of inputs.values()) input.disabled = true
+      message.textContent = ''
+      if (!keepResults) clear(results)
+      try {
+        const reply = await request(op, payload, 15000)
+        if (!active()) return
+        if (reply?.error || !reply) throw new Error(reply?.error || t('The SSH workspace selection expired. Search again.'))
+        receive(reply)
+      } catch (error) {
+        if (active()) message.textContent = error.message
+      } finally {
+        busy = false
+        save.disabled = revoke.disabled = false
+        scan.disabled = !binding || dirty || snapshot.uncertain
+        for (const input of inputs.values()) input.disabled = false
+      }
+    }
+    const save = h('button', { class: 'btn sm', onClick: () => {
+      const values = Object.fromEntries([...inputs].map(([key, input]) => [key, String(input.value)]))
+      return run('sshWorkspace.save', { ...values, port: /^\d{1,5}$/.test(values.port) ? Number(values.port) : null,
+        hostId: values.hostId || null, nativeId: values.nativeId || null, revision }, draw)
+    } }, t('Save SSH binding'))
+    const revoke = h('button', { class: 'btn sm', onClick: () => run('sshWorkspace.revoke', { revision }, draw) }, t('Revoke SSH binding'))
+    const scan = h('button', { class: 'btn sm', onClick: () => run('sshWorkspace.scan', { revision }, (reply) => {
+      const selectedView = h('div')
+      append(results, [reply.partial && h('p', { class: 'banner' }, t('Partial SSH scan. Some repositories may not be listed.')),
+        !reply.repos.length && h('p', null, t('No repositories found within the scan bounds')),
+        h('div', { class: 'actions-wrap' }, reply.repos.map((relative) => h('button', { class: 'btn sm', onClick: async () => {
+          if (!active() || busy || dirty) return
+          busy = true
+          clear(selectedView)
+          const selection = await request('sshWorkspace.select', { ticket: reply.ticket, relative }).catch(() => null)
+          busy = false
+          if (!active() || dirty) return
+          if (!selection) {
+            message.textContent = t('The SSH workspace selection expired. Search again.')
+            return
+          }
+          message.textContent = ''
+          const history = h('div', { role: 'status' })
+          const read = h('button', { class: 'btn sm', onClick: async () => {
+            if (!active() || busy || dirty) return
+            read.disabled = true
+            clear(history)
+            try {
+              await run('sshWorkspace.history', { revision, selectionTicket: selection.selectionTicket }, ({ branch, head, commits, state }) => {
+                const note = state === 'objects-unavailable' ? t('History is incomplete: packed or missing commit objects were not read.') :
+                  state === 'unborn' ? t('This branch has no commits yet.') : state === 'limit' ? t('Showing the latest 12 first-parent commits.') : ''
+                append(history, [h('p', { class: 'mono' }, `${branch ?? t('Detached HEAD')}${head ? ` · ${head.slice(0, 12)}` : ''}`),
+                  note && h('p', { class: 'dim' }, note),
+                  commits.length > 0 && h('ul', null, commits.map(({ oid, subject }) => h('li', null, h('code', { title: oid }, oid.slice(0, 12)), ' ', subject)))])
+              }, true)
+            } finally { read.disabled = false }
+          } }, t('Read Git history'))
+          selectedView.append(h('p', { class: 'mono' }, `${t('Selected path (read-only)')}: ${selection.path}`), read, history)
+        } }, relative === '.' ? t('Workspace root repository') : relative))), selectedView])
+    }) }, t('Search only this SSH root'))
+    scan.disabled = !binding || snapshot.uncertain === true
+    append(clear(body), [h('p', { class: 'dim' }, t('Manually enter the host and root shown in Orca. Git Control does not verify them through Orca’s host catalog. Opening or saving does not connect.')),
+      h('p', { class: 'dim' }, t('Leaving the workspace ID blank is explicit manual mode, not the focused workspace. A saved workspace ID must match Orca’s reported focus.')),
+      snapshot.uncertain && h('p', { class: 'banner' }, t('The previous storage change could not be verified. Save or revoke before searching.')),
+      rows, h('div', { class: 'actions-wrap' }, save, (binding || snapshot.error) && revoke, scan),
+      binding && h('p', { class: 'mono' }, `${binding.account}@${binding.host} · ${binding.port} · ${binding.root}`),
+      h('p', { class: 'dim' }, t('Search and history each open one separate SSH connection using an already trusted host key. This view does not run Git commands or check working-tree status.')),
+      message, results])
+  }
+}
+
 async function openAutomationSettings() {
   const body = h('div', null, h('p', { class: 'dim' }, t('Reading the focused Orca workspace…')))
   openSheet(t('Automation'), body)
@@ -4156,44 +4268,52 @@ async function openAutomationSettings() {
       `${t('Effective')}: ${onOff(values.enabled)} (${source(values.workspace.mode !== 'inherit')}) · ${t('Global default')}: ${onOff(values.global.enabled)}`))
     for (const [key, { min, max, label }] of Object.entries(fields)) {
       const override = values.workspace.timing?.[key]
-      const input = h('input', { type: 'number', min, max, step: 1, placeholder: t('Inherit') })
-      input.value = override ?? ''
+      const input = h('input', { type: 'number', min, max, step: 0.1, placeholder: t('Inherit') })
+      input.value = override?.toFixed(1) ?? ''
       inputs.set(key, input)
-      container.append(h('label', null, `${t(label)} (ms) `, input), h('p', { class: 'dim' },
-        `${t('Effective')}: ${values.timing[key]} ms (${source(override !== undefined)}) · ${t('Global default')}: ${values.global.timing[key]} ms · ${min}–${max} ms`))
+      container.append(h('label', null, `${t(label)} (s) `, input), h('p', { class: 'dim' },
+        `${t('Effective')}: ${values.timing[key].toFixed(1)} s (${source(override !== undefined)}) · ${t('Global default')}: ${values.global.timing[key].toFixed(1)} s · ${min.toFixed(1)}–${max.toFixed(1)} s`))
     }
     const message = h('p', { class: 'dim', role: 'status' })
+    const pin = process === 'branch' && h('button', { class: 'btn sm', onClick: () => submit({ pinGlobalTiming: true }) }, t('Pin global timing now'))
     const save = h('button', { class: 'btn sm', onClick: async () => {
       const timing = {}
       for (const [key, input] of inputs) {
         const text = String(input.value)
         if (!text && !input.validity?.badInput) continue
         const number = Number(text)
-        if (!/^\d+$/.test(text) || !Number.isInteger(number) || number < fields[key].min || number > fields[key].max) {
-          message.textContent = t('Enter a whole number within the displayed bounds, or leave the field blank to inherit.')
+        if (!/^\d+(?:\.\d)?$/.test(text) || number < fields[key].min || number > fields[key].max) {
+          message.textContent = t('Enter seconds with at most one decimal place within the displayed bounds, or leave the field blank to inherit.')
           input.focus()
           return
         }
         timing[key] = number
       }
+      await submit({ mode: mode.value, timing })
+    } }, t('Save'))
+    async function submit(values) {
       save.disabled = true
-      const saved = await request('automation.settings.save', { id: snapshot.id, process, values: { mode: mode.value, timing } }).catch(() => false)
+      if (pin) pin.disabled = true
+      const saved = await request('automation.settings.save', { id: snapshot.id, process, values }).catch(() => false)
       const current = await read()
       if (!active()) return
       if (current?.id !== snapshot.id) return unavailable()
       if (!saved) {
         message.textContent = t('Save could not be verified.')
         save.disabled = false
+        if (pin) pin.disabled = false
         return
       }
       drawProcess(container, current.processes.find((row) => row.process === process))
       container.append(h('p', { class: 'dim', role: 'status' }, t('Saved and verified.')))
-    } }, t('Save'))
-    container.append(save, message)
+    }
+    container.append(save)
+    if (pin) container.append(pin)
+    container.append(message)
   }
 
   clear(body).append(h('p', null, t('Focused Orca workspace'), ': ', snapshot.label), h('p', { class: 'dim mono' }, snapshot.id),
-    h('p', { class: 'dim' }, t('Blank timing fields inherit Orca plugin settings. Network automation requires an explicit refresh after changes.')))
+    h('p', { class: 'dim' }, t('Blank timing fields inherit Orca plugin settings. Legacy timings are displayed rounded up to tenths of a second and keep their original precision until changed. Network automation requires an explicit refresh after changes.')))
   for (const row of snapshot.processes) {
     const container = h('fieldset', null)
     drawProcess(container, row)
@@ -4265,6 +4385,7 @@ function renderHeader() {
     !st.upstream && st.branch && h('span', { class: 'sync', title: t('This branch has no remote branch yet: Push publishes it') }, t('not published')),
     state.workspaceRepoScope && h('span', { class: 'dim', title: `${state.workspaceRepoScope.root} · ${state.workspaceRepoScope.workspaceId}` }, t('Workspace selection')),
     h('button', { class: 'btn sm', onClick: chooseWorkspaceRepository }, icon('folder', 12), t('Find workspace repositories')),
+    h('button', { class: 'btn sm', onClick: openSshWorkspace }, icon('server', 12), t('SSH workspace binding')),
     ciBadge(),
     panelMetadataSnapshot && h('span', { class: 'dim', title: t('Metadata only: HEAD and known operation markers. Working tree, conflicts and ahead/behind were not checked.') },
       `${t('Git metadata snapshot')} · ${panelMetadataSnapshot.branch || panelMetadataSnapshot.detached} · ${panelMetadataSnapshot.markers.join(', ') || t('No known operation markers')} · ${new Date(panelMetadataSnapshot.checkedAt).toLocaleTimeString()}`),
@@ -4311,7 +4432,7 @@ async function resolveWithAi() {
   setBusy(1)
   try {
     const r = await request('ai.resolve', { repo: state.repo }, 30000)
-    toast(t('{agent} is resolving the conflicts in a new terminal. Review its work, then press Continue.', { agent: r.agent }), 'ok', 7000)
+    toast(r.needsPrompt ? t('{agent} opened in a new terminal. Enter your conflict-resolution request there; review any changes before pressing Continue.', { agent: r.agent }) : t('{agent} is resolving the conflicts in a new terminal. Review its work, then press Continue.', { agent: r.agent }), 'ok', 7000)
   } catch (e) {
     toast(e.message, 'error')
   } finally {
@@ -7379,6 +7500,10 @@ async function preCommitCheck() {
 }
 
 /* ---------- 2. AI explains a commit or a merge request ---------- */
+function hermesInlineNotice(route) {
+  return t('Hermes inline sends the supplied diff and context to {endpoint} (model: {model}). It does not use your active Hermes profile.', { endpoint: route.baseUrl, model: route.model })
+}
+
 async function explainSheet(target) {
   const what = target.item ? `${mrRef(target.item)} · ${target.item.title}` : `${target.hash.slice(0, 7)}${target.subject ? ` · ${target.subject}` : ''}`
   const body = h('div', { class: 'explain' })
@@ -7387,23 +7512,40 @@ async function explainSheet(target) {
   sheet.el.classList.add('wide-sheet')
   placeSheet(sheet.el)
   const status = h('div', { class: 'ai-status' })
-  const run1 = async () => {
+  const repo = state.repo
+  const run1 = async ({ agent, inlineRoute } = {}) => {
     clear(body).append(h('div', { class: 'explain-wait' }, h('span', { class: 'ai-dots' }, h('i'), h('i'), h('i')), status))
     const stop = aiTicker(status, 'AI', target.item ? t('the merge request') : t('the commit'))
     try {
-      const r = await request('ai.explain', target.item ? { item: { ...target.item, ci: undefined } } : { repo: state.repo, hash: target.hash }, 118000)
+      const input = target.item ? { item: { ...target.item, ci: undefined } } : { repo, hash: target.hash }
+      const r = await request('ai.explain', { ...input, agent, inlineConsent: inlineRoute }, 118000)
       stop()
       if (!sheet.el.isConnected) return
       clear(body).append(
-        h('div', { class: 'explain-head' }, icon('wand', 13), h('span', null, t('Explained by {agent}. It reads the diff; check anything important.', { agent: r.agent })), h('span', { class: 'grow' }), h('button', { class: 'btn sm', onClick: run1 }, icon('refresh', 12), t('Explain again')), h('button', { class: 'btn sm', onClick: () => copy(r.text) }, icon('copy', 12), t('Copy'))),
-        mdRender(r.text)
+        h('div', { class: 'explain-head' }, icon('wand', 13), h('span', null, t('Explained by {agent}. It reads the diff; check anything important.', { agent: r.agent })), h('span', { class: 'grow' }), h('button', { class: 'btn sm', onClick: prepare }, icon('refresh', 12), t('Explain again')), h('button', { class: 'btn sm', onClick: () => copy(r.text) }, icon('copy', 12), t('Copy'))),
+        agent === 'hermes-inline' ? h('pre', { style: { whiteSpace: 'pre-wrap' } }, r.text) : mdRender(r.text)
       )
     } catch (e) {
       stop()
-      if (sheet.el.isConnected) clear(body).append(h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message), h('button', { class: 'btn sm', style: { marginTop: '10px' }, onClick: run1 }, icon('refresh', 12), t('Try again'))))
+      if (sheet.el.isConnected) clear(body).append(h('div', { class: 'empty' }, icon('alert', 28), h('div', null, e.message), h('button', { class: 'btn sm', style: { marginTop: '10px' }, onClick: prepare }, icon('refresh', 12), t('Try again'))))
     }
   }
-  run1()
+  async function prepare() {
+    try {
+      const selection = await request('ai.inlineRoute', {})
+      if (!sheet.el.isConnected) return
+      if (selection.agent !== 'hermes-inline') return run1(selection)
+      if (target.item || !selection.inlineRoute) {
+        clear(body).append(h('p', null, target.item ? t('Hermes inline only explains local commits.') : t('Configure Hermes inline in Orca Settings → Plugins → Git Control.')))
+        return
+      }
+      clear(body).append(h('p', null, hermesInlineNotice(selection.inlineRoute)),
+        h('button', { class: 'btn primary', onClick: () => run1(selection) }, t('Send diff and explain')))
+    } catch (e) {
+      if (sheet.el.isConnected) clear(body).append(h('p', null, e.message))
+    }
+  }
+  prepare()
 }
 
 /* ---------- 3. drag a branch onto another: merge, rebase or push ---------- */
@@ -8004,30 +8146,58 @@ function aiTicker(statusEl, name, what = t('your changes')) {
   }
 }
 
+function aiAgentSelector(onSelection = () => {}) {
+  let agents = [
+    { id: 'claude', name: 'Claude Code', available: true },
+    { id: 'codex', name: 'Codex', available: true },
+    { id: 'hermes', name: 'Hermes Agent', terminalOnly: true },
+    { id: 'hermes-inline', name: 'Hermes Agent (inline)', hermesInline: true }
+  ]
+  let agent
+  let route
+  let chosen = false
+  const select = h('select', { onChange: () => {
+    chosen = true
+    agent = select.value
+    onSelection(agent, route)
+    request('ai.settings', { agent }).then((r) => {
+      route = r.inlineRoute
+      onSelection(agent, route)
+    }).catch((e) => toast(e.message, 'error'))
+  } })
+  const fill = () => {
+    clear(select)
+    for (const a of agents) {
+      const label = a.terminalOnly ? t('{name} (terminal only)', { name: a.name }) : a.available === false ? t('{name} (not installed)', { name: a.name }) : a.name
+      select.append(h('option', { value: a.id, selected: a.id === agent, disabled: a.available === false && a.id !== agent }, label))
+    }
+  }
+  fill()
+  request('ai.settings', {}, 20000)
+    .then((r) => {
+      if (!Array.isArray(r.agents)) return
+      agents = r.agents
+      if (!chosen) agent = r.agent
+      route = r.inlineRoute
+      fill()
+      onSelection(agent, route)
+    })
+    .catch(() => {})
+  return { select, id: () => agent, route: () => route, name: () => agents.find((a) => a.id === agent)?.name || 'AI' }
+}
+
 async function aiCommitModal({ staged, total, onUse, onCommit }) {
   closeOverlays()
   const prefs = store.get('aiPrefs', { instructions: '' })
-  let agents = [
-    { id: 'claude', name: 'Claude Code', available: true },
-    { id: 'codex', name: 'Codex', available: true }
-  ]
-  let agent = 'claude'
+  const repo = state.repo
+  const notice = h('p', { class: 'dim', hidden: true })
+  const selector = aiAgentSelector((agent, route) => {
+    notice.hidden = agent !== 'hermes-inline'
+    notice.textContent = route ? hermesInlineNotice(route) : t('Configure Hermes inline in Orca Settings → Plugins → Git Control.')
+  })
+  const agentSel = selector.select
   let gen = 0 // bumps on each run so a cancelled run's answer is ignored
   let busy = false
-
-  const agentSel = h('select', { onChange: () => request('ai.settings', { agent: agentSel.value }).catch(() => {}) })
-  const fillAgents = () => {
-    clear(agentSel)
-    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, a.available ? a.name : t('{name} (not installed)', { name: a.name })))
-  }
-  fillAgents()
-  request('ai.settings', {}, 20000)
-    .then((r) => {
-      agents = r.agents
-      agent = r.agent
-      fillAgents()
-    })
-    .catch(() => {})
 
   const scopeSel = h(
     'select',
@@ -8048,7 +8218,7 @@ async function aiCommitModal({ staged, total, onUse, onCommit }) {
     result.classList.toggle('generating', on)
     result.readOnly = on
     stopTick()
-    if (on) stopTick = aiTicker(status, agents.find((a) => a.id === agentSel.value)?.name || 'AI', 'your changes')
+    if (on) stopTick = aiTicker(status, selector.name(), 'your changes')
     else append(clear(status), [text || ''])
     append(clear(genBtn), [on ? [icon('x', 13), t('Stop')] : [icon(result.value.trim() ? 'refresh' : 'wand', 13), result.value.trim() ? t('Regenerate') : t('Generate')]])
     genBtn.className = `btn sm ai-gen ${on ? 'stop' : ''}`
@@ -8064,11 +8234,11 @@ async function aiCommitModal({ staged, total, onUse, onCommit }) {
     }
     const my = ++gen
     store.set('aiPrefs', { instructions: instructions.value })
-    const name = agents.find((a) => a.id === agentSel.value)?.name || 'AI'
+    const name = selector.name()
     setBusy2(true, t('{name} is reading your changes…', { name }))
     const started = Date.now()
     try {
-      const msg = await request('ai.commitMessage', { repo: state.repo, agent: agentSel.value, instructions: instructions.value, scope: scopeSel.value }, 115000)
+      const msg = await request('ai.commitMessage', { repo, agent: selector.id(), inlineConsent: selector.id() === 'hermes-inline' ? selector.route() : undefined, instructions: instructions.value, scope: scopeSel.value }, 115000)
       if (my !== gen) return
       result.value = msg
       setBusy2(false, t('Generated by {name} in {secs}s. Review and edit before committing.', { name, secs: ((Date.now() - started) / 1000).toFixed(1) }))
@@ -8105,6 +8275,7 @@ async function aiCommitModal({ staged, total, onUse, onCommit }) {
     { class: 'dialog ai-dialog', role: 'dialog', 'aria-label': t('Generate commit message') },
     h('div', { class: 'ai-title' }, h('div', null, h('h3', null, t('Generate commit message')), h('p', null, t('An AI agent reads your diff and drafts a message. Nothing is committed until you choose.')))),
     h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel), h('div', { class: 'field grow' }, h('label', null, t('Changes')), scopeSel)),
+    notice,
     h('div', { class: 'field' }, h('label', null, t('Instructions')), instructions),
     h('div', { class: 'field' }, h('div', { class: 'ai-msg-head' }, h('label', null, t('Message')), genBtn), aiWrap(result)),
     status,
@@ -8153,23 +8324,24 @@ function reviewBody(md) {
 async function localReviewModal({ source, target, staged = false, onNext } = {}) {
   closeOverlays('.menu')
   const prefs = store.get('aiReviewPrefs', { instructions: '' })
-  let agents = [
-    { id: 'claude', name: 'Claude Code', available: true },
-    { id: 'codex', name: 'Codex', available: true }
-  ]
-  let agent = 'claude'
+  const repo = state.repo
+  const localSource = source || state.status?.branch
+  const notice = h('p', { class: 'dim', hidden: true })
+  let autoStart = true
+  const selector = aiAgentSelector((agent, route) => {
+    notice.hidden = agent !== 'hermes-inline'
+    const scope = staged ? t('Only the staged diff and your instructions. No unstaged or untracked files.') :
+      t('Only the local branch diff {source} → {target} and your instructions. No fetch, working-tree changes, or untracked files.', { source: localSource, target })
+    notice.textContent = route ? `${hermesInlineNotice(route)} ${scope}` : t('Configure Hermes inline in Orca Settings → Plugins → Git Control.')
+    if (autoStart) {
+      autoStart = false
+      if (agent !== 'hermes-inline') void generate()
+    }
+  })
+  const agentSel = selector.select
   let gen = 0
   let busy = false
   const what = staged ? t('staged changes') : `${source || state.status?.branch || t('this branch')} → ${target}`
-  const agentSel = h('select', { onChange: () => request('ai.settings', { agent: agentSel.value }).catch(() => {}) })
-  const fillAgents = () => {
-    clear(agentSel)
-    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, a.available ? a.name : t('{name} (not installed)', { name: a.name })))
-  }
-  fillAgents()
-  request('ai.settings', {}, 20000)
-    .then((r) => ((agents = r.agents), (agent = r.agent), fillAgents()))
-    .catch(() => {})
   const instructions = h('textarea', { rows: 2, placeholder: t('Optional, e.g. "Write in Thai", "Focus on security", "We use React Query"') })
   instructions.value = prefs.instructions || ''
   const out = h('div', { class: 'local-review-out' }, h('div', { class: 'dim local-review-empty' }, icon('sparkle', 14), t('The review of {what} appears here. Nothing is posted anywhere.', { what })))
@@ -8183,7 +8355,7 @@ async function localReviewModal({ source, target, staged = false, onNext } = {})
   const sync = (on, text, verdict) => {
     busy = on
     stopTick()
-    if (on) stopTick = aiTicker(status, agents.find((a) => a.id === agentSel.value)?.name || 'AI', what)
+    if (on) stopTick = aiTicker(status, selector.name(), what)
     else append(clear(status), [text || ''])
     append(clear(genBtn), [on ? [icon('x', 13), t('Stop')] : [icon(has ? 'refresh' : 'sparkle', 13), has ? t('Review again') : t('Start review')]])
     genBtn.className = `btn sm ai-gen ${on ? 'stop' : 'ai-review-btn'}`
@@ -8199,21 +8371,23 @@ async function localReviewModal({ source, target, staged = false, onNext } = {})
       gen++
       return sync(false, t('Stopped.'))
     }
+    if (!selector.id()) return
     const my = ++gen
     store.set('aiReviewPrefs', { instructions: instructions.value })
-    const name = agents.find((a) => a.id === agentSel.value)?.name || 'AI'
+    const name = selector.name()
+    const inline = selector.id() === 'hermes-inline'
     sync(true, t('{name} is reading {what}…', { name, what }))
     out.classList.add('generating')
     const started = Date.now()
     try {
-      const r = await request('ai.reviewLocal', { repo: state.repo, source, target, staged, agent: agentSel.value, instructions: instructions.value }, 178000)
+      const r = await request('ai.reviewLocal', { repo, source: inline ? localSource : source, target, staged, agent: selector.id(), inlineConsent: inline ? selector.route() : undefined, instructions: instructions.value }, 178000)
       if (my !== gen) return
       has = true
-      clear(out).append(reviewBody(r.review))
+      clear(out).append(inline ? h('pre', { style: { whiteSpace: 'pre-wrap' } }, r.review) : reviewBody(r.review))
       const leftFiles = r.left?.length ? r.left.slice(0, 5).join(', ') + (r.left.length > 5 ? '…' : '') : ''
       const note = r.left?.length ? ' ' + (r.left.length > 1 ? t('{n} big files were left out: {files}.', { n: r.left.length, files: leftFiles }) : t('{n} big file was left out: {files}.', { n: r.left.length, files: leftFiles })) : ''
       const secs = ((Date.now() - started) / 1000).toFixed(1)
-      sync(false, (r.files === 1 ? t('Reviewed {n} file with {name} in {secs}s.', { n: r.files, name, secs }) : t('Reviewed {n} files with {name} in {secs}s.', { n: r.files, name, secs })) + note + ' ' + t('Click a file:line to open it.'), r.verdict)
+      sync(false, (r.files === 1 ? t('Reviewed {n} file with {name} in {secs}s.', { n: r.files, name, secs }) : t('Reviewed {n} files with {name} in {secs}s.', { n: r.files, name, secs })) + note + (inline ? '' : ' ' + t('Click a file:line to open it.')), r.verdict)
     } catch (e) {
       if (my !== gen) return
       sync(false, '')
@@ -8232,8 +8406,9 @@ async function localReviewModal({ source, target, staged = false, onNext } = {})
   const box = h(
     'div',
     { class: 'dialog ai-dialog local-review-dialog', role: 'dialog' },
-    h('div', { class: 'ai-title' }, h('span', { class: 'ai-badge' }, icon('sparkle', 14)), h('div', null, h('h3', null, staged ? t('Review your changes with AI') : t('Review with AI before the merge request')), h('p', null, staged ? t('Before you commit: the staged changes, or every change when nothing is staged') : t('{source} → {target}: the changes the merge request will show', { source: source || state.status?.branch, target })))),
+    h('div', { class: 'ai-title' }, h('span', { class: 'ai-badge' }, icon('sparkle', 14)), h('div', null, h('h3', null, staged ? t('Review your changes with AI') : t('Review with AI before the merge request')), h('p', null, staged ? t('Review changes before you commit.') : t('{source} → {target}', { source: localSource, target })))),
     h('div', { class: 'ai-row' }, h('div', { class: 'field grow' }, h('label', null, t('Agent')), agentSel)),
+    notice,
     h('div', { class: 'field' }, h('label', null, t('Instructions')), instructions),
     h('div', { class: 'field' }, h('div', { class: 'ai-msg-head' }, h('label', { class: 'row' }, t('Review'), verdictEl), genBtn), out),
     status,
@@ -8243,7 +8418,6 @@ async function localReviewModal({ source, target, staged = false, onNext } = {})
   mountOverlay(overlay, close)
   document.addEventListener('keydown', onKey)
   sync(false, '')
-  generate() // start at once: opening it is asking for it
 }
 
 /* =========================================================================
@@ -8574,7 +8748,14 @@ async function mergeRequestDialog(target, source, swapped) {
               body.classList.add('generating')
               title.readOnly = body.readOnly = true
               try {
-                const r = await request('ai.mrDescription', { repo, target: info.target, source: info.source, instructions: store.get('aiPrefs', {}).instructions || '' }, 118000)
+                const { agent, inlineRoute } = await request('ai.inlineRoute', {})
+                if (agent === 'hermes-inline') {
+                  if (!inlineRoute) throw new Error(t('Configure Hermes inline in Orca Settings → Plugins → Git Control.'))
+                  const scope = t('Only the local branch diff {source} → {target} and your instructions. No fetch, commit subjects, or untracked files. Nothing is published.', { source: info.source, target: info.target })
+                  if (!(await confirmBox(t('Send local branch diff to Hermes?'), `${hermesInlineNotice(inlineRoute)}\n\n${scope}`, t('Send diff and draft')))) return
+                  if (!b.isConnected) return
+                }
+                const r = await request('ai.mrDescription', { repo, target: info.target, source: info.source, agent, inlineConsent: inlineRoute, instructions: store.get('aiPrefs', {}).instructions || '' }, 118000)
                 if (r.title) title.value = r.title
                 if (r.body) body.value = r.body
               } catch (err) {
@@ -9478,24 +9659,11 @@ async function aiReviewModal(it) {
   closeOverlays()
   const noun = it.provider === 'gitlab' ? t('merge request') : t('pull request')
   const prefs = store.get('aiReviewPrefs', { instructions: '' })
-  let agents = [
-    { id: 'claude', name: 'Claude Code', available: true },
-    { id: 'codex', name: 'Codex', available: true }
-  ]
-  let agent = 'claude'
+  const selector = aiAgentSelector()
+  const agentSel = selector.select
   let gen = 0
   let busy = false
   let verdict = 'comment'
-
-  const agentSel = h('select', { onChange: () => request('ai.settings', { agent: agentSel.value }).catch(() => {}) })
-  const fillAgents = () => {
-    clear(agentSel)
-    for (const a of agents) agentSel.append(h('option', { value: a.id, selected: a.id === agent, disabled: !a.available }, a.available ? a.name : t('{name} (not installed)', { name: a.name })))
-  }
-  fillAgents()
-  request('ai.settings', {}, 20000)
-    .then((r) => ((agents = r.agents), (agent = r.agent), fillAgents()))
-    .catch(() => {})
   const instructions = h('textarea', { rows: 2, placeholder: t('Optional, e.g. "Write in Thai", "Focus on security", "We use React Query"') })
   instructions.value = prefs.instructions || ''
   const result = h('textarea', { class: 'ai-result', rows: 12, placeholder: t('The review appears here. Edit it before posting.') })
@@ -9513,7 +9681,7 @@ async function aiReviewModal(it) {
     result.classList.toggle('generating', on)
     result.readOnly = on
     stopTick()
-    if (on) stopTick = aiTicker(status, agents.find((a) => a.id === agentSel.value)?.name || 'AI', t('the {noun}', { noun }))
+    if (on) stopTick = aiTicker(status, selector.name(), t('the {noun}', { noun }))
     else append(clear(status), [text || ''])
     append(clear(genBtn), [on ? [icon('x', 13), t('Stop')] : [icon(result.value.trim() ? 'refresh' : 'wand', 13), result.value.trim() ? t('Review again') : t('Start review')]])
     genBtn.className = `btn sm ai-gen ${on ? 'stop' : ''}`
@@ -9534,11 +9702,11 @@ async function aiReviewModal(it) {
     }
     const my = ++gen
     store.set('aiReviewPrefs', { instructions: instructions.value })
-    const name = agents.find((a) => a.id === agentSel.value)?.name || 'AI'
+    const name = selector.name()
     sync(true, t('{name} is reading the {noun}…', { name, noun }))
     const started = Date.now()
     try {
-      const r = await request('ai.review', { ...it, ci: undefined, agent: agentSel.value, instructions: instructions.value }, 118000)
+      const r = await request('ai.review', { ...it, ci: undefined, agent: selector.id(), instructions: instructions.value }, 118000)
       if (my !== gen) return
       result.value = r.review
       verdict = r.verdict
@@ -11749,6 +11917,7 @@ function renderManualStart() {
     state.workspaceRepoScope && h('div', { class: 'dim mono' }, `${state.workspaceRepoScope.root} · ${state.workspaceRepoScope.workspaceId}`),
     h('div', { class: 'empty-actions' },
       h('button', { class: 'btn sm', onClick: chooseWorkspaceRepository }, icon('folder', 12), t('Find workspace repositories')),
+      h('button', { class: 'btn sm', onClick: openSshWorkspace }, icon('server', 12), t('SSH workspace binding')),
       h('button', { class: 'btn sm', onClick: (e) => repoMenu(e.currentTarget) }, icon('branch', 12), t('Choose repository')),
       h('button', { class: 'btn sm', onClick: manualRefresh }, icon('refresh', 12), t('Refresh'))))])
 }

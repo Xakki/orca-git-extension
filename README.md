@@ -178,6 +178,27 @@ suggested as you type), and from a server's ⋯ menu search it again, change the
 Git runs on the server through your own `ssh`, so a server must log in with a key, without a password.
 When one cannot be reached, its row says why and what to do, step by step.
 
+#### Search one SSH workspace root
+
+In Git Control, open **SSH workspace binding**. Enter the exact hostname or IP, login, port, and
+absolute workspace root shown in Orca. **Save SSH binding** stores these coordinates in Git Control,
+not in Orca's SSH settings. **Revoke SSH binding** removes them. Opening, saving and revoking do not
+connect. If Orca reports a stable workspace ID, you can enter it and the exact `ssh:` host ID as an
+extra focus check. On older Orca versions, leave the IDs blank and use the explicitly shown target;
+Git Control does not infer a focused SSH workspace or query Orca's all-host catalog.
+
+**Search only this SSH root** opens a separate OpenSSH connection to the saved endpoint. The host
+key must already be trusted. This search does not use SSH aliases or proxy settings; it uses the
+native SSH client's default keys or agent. The remote host needs Linux, `/usr/bin/python3` and a
+supported local filesystem (ext2/3/4, XFS, Btrfs or tmpfs). Search is bounded and does not follow
+symlinks, hidden children, Gitfiles or nested mounts. Selecting a result does not connect or add it
+to the regular Git Control menu. On the selected result, **Read Git history** opens a new connection
+to the same binding and shows the branch or detached HEAD and up to 12 first-parent commit subjects.
+This read supports direct `.git` directories, SHA-1, plain ASCII branch names, and loose commit
+objects (branch refs can be packed). It reports incomplete history when a commit object is missing
+or stored in a pack. It does not load Git configuration, run Git, fetch objects, inspect working-tree
+status, or make changes. Both operations are manual only.
+
 ### Work by keyboard
 **Ctrl+.** opens every command by name (fetch, pull, push, stash, new branch, any tab). In the graph,
 ↑ ↓ (or j k) move, Enter opens, / searches and Esc closes. **Ctrl+Z** undoes the last action.
@@ -193,7 +214,56 @@ the sidebar each keep their own level.
 - Comes back to the tab, scroll position and open commit you left in each project
 - Follows Orca's light and dark themes; works in the narrow sidebar and on phones through Orca's web client
 
-AI features use the Claude Code or Codex CLI you have installed (Settings → Plugins → Git Control).
+### Git Control AI vs. Orca agents
+
+Git Control’s inline AI features use the Claude Code or Codex CLI you have installed
+(Settings → Plugins → Git Control). **AI resolve all** also uses that setting, but opens a terminal
+instead of returning an inline answer. This setting is separate from Orca’s native agent picker.
+
+Choose **Hermes Agent (terminal only)** to use **AI resolve all** in a local Orca workspace. It opens
+[`hermes chat`](https://hermes-agent.nousresearch.com/docs/reference/cli-commands#hermes-chat) without
+submitting a prompt or sending a diff. Enter the request yourself and review any changes before continuing Git.
+Hermes must be on the terminal’s `PATH` and configured separately. The interactive session uses your Hermes
+profile, tools and approval settings; Hermes can keep session history and send your request and context to its
+configured model provider. Git Control does not grant tool permissions, read the session back, or forward Hermes over SSH.
+
+**Hermes Agent (inline)** is a separate, local Linux option for commit-message drafts, local commit explanations,
+local read-only reviews and PR/MR title and description drafts. It uses Hermes `AIAgent`, not the Hermes Subscription
+Proxy or your active Hermes profile. It does not start a gateway, run tools, write Git changes, publish, or fall back
+to another agent. Existing remote PR/MR reviews and explanations, conflict resolution, and SSH repositories are
+not supported by this option. Claude Code, Codex and the manual Hermes terminal option remain separate.
+
+In **Orca Settings → Plugins → Git Control**, set:
+
+1. **Hermes inline: Python executable (Linux)** — absolute path to the Python of your trusted Hermes install,
+   including its installed dependencies (for example `/absolute/hermes-env/bin/python`). Do not use a command line.
+2. **Hermes inline: source directory** — absolute path to that trusted Hermes source checkout. The bridge
+   supports revision `de1b6ad13e225cd82e42b89d78c2ae05708085b4` and checks the SDK files it depends on.
+   A Hermes upgrade can require a matching Git Control update.
+3. **Hermes inline: HTTPS provider base URL** — an explicit OpenAI-compatible Chat Completions base URL,
+   for example `https://inference.example/v1`. Do not include `/chat/completions`, credentials or a query string.
+4. **Hermes inline: exact model ID** — the exact model served by that endpoint.
+5. In your own Orca launcher or secret manager, have the worker inherit `ORCA_HERMES_INLINE_TOKEN` and restart
+   the worker if already running. Do not enter the token in Git Control settings. Git Control passes it only
+   to the bridge child and does not store it. Select **Hermes Agent (inline)** as the AI agent.
+
+Selecting the agent does not start it. **Generate** displays the destination and sends the selected diff,
+recent subjects and optional instructions; explaining a commit asks you to **Send diff and explain** first.
+For a local review, **Start review** sends only the staged diff or the diff of the two indicated local branches,
+plus optional instructions. If nothing is staged, stage the intended files first: the review will not fall back
+to unstaged or untracked files. **Write with AI → Send diff and draft** sends the two local branches' diff and
+optional instructions, not commit subjects, then fills editable PR/MR title and description fields. Neither action
+fetches or publishes, and remote-tracking branches are not substituted for local branches.
+Only send repository content you intend to share with that provider. Drafts remain editable until you act. Git Control creates private scratch directories under the
+worker's temporary directory; it does not clean up unrelated files. Oversized requests or invalid bridge
+results fail rather than sending elsewhere.
+
+Orca’s [v1.4.248 plugin API](https://github.com/stablyai/orca/blob/v1.4.248/docs/reference/plugin-host-api.md#agentlaunch)
+and the [newer API snapshot reviewed here](https://github.com/stablyai/orca/blob/4eb988cba10d7835ef9af19c6db1dc76b1c483cc/docs/reference/plugin-host-api.md#agentlaunch)
+can launch a known agent ID and return a terminal ID, not an AI answer. `agents.list` reports agent
+sessions, not which agents are available to launch. Neither API exposes Orca’s native picker to plugins.
+For another agent, choose it manually in Orca in the intended workspace and review its answer there;
+Git Control does not launch it or import the answer.
 
 ## Languages
 

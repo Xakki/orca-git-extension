@@ -46,10 +46,10 @@ export function installWorkspaceRepositories(orca, handle) {
   let scanning = false
   let generation = 0
   let observedId
-  const fail = (error) => ({ error, repos: [], partial: false })
+  const fail = (error, reason) => ({ error, ...(reason ? { reason } : {}), repos: [], partial: false })
 
   handle('workspace.repos.scan', async () => {
-    if (process.platform !== 'linux') return fail('Scoped folder scanning currently requires Linux')
+    if (process.platform !== 'linux') return fail('Scoped folder scanning currently requires Linux', 'local-scan-unavailable')
     if (scanning) return fail('A scoped folder scan is already running')
     scanning = true
     const owner = ++generation
@@ -57,12 +57,15 @@ export function installWorkspaceRepositories(orca, handle) {
     let root
     try {
       const id = await identity()
-      if (!id || !host.has('workspace.list')) return fail('No focused Orca workspace with a stable identity')
+      if (!id || !host.has('workspace.list')) return fail('No focused Orca workspace with a stable identity', 'workspace-unidentified')
       // Orca may consult its catalog here, but this handler is reached only by the explicit scan button.
       const { workspaces, truncated } = await host.call('workspace.list', {})
       if (truncated !== false) return fail('Orca did not return a complete workspace catalog')
       const rows = Array.isArray(workspaces) ? workspaces.filter((row) => row?.id === id) : []
       const selected = rows[0]
+      if (rows.length === 1 && typeof selected.hostId === 'string' && selected.hostId.startsWith('ssh:') && selected.hostId.length > 4) {
+        return fail('Scoped discovery is local only', 'ssh-workspace')
+      }
       if (rows.length !== 1 || selected.kind !== 'folder' || ![null, 'local'].includes(selected.hostId) || typeof selected.path !== 'string' || !path.isAbsolute(selected.path) || selected.path.startsWith('//')) return fail('Select one focused local Orca folder workspace')
       const canonical = path.resolve(selected.path)
       if (await realpath(canonical) !== canonical || (await identity()) !== id || owner !== generation) return fail('Workspace root is redirected or no longer focused')

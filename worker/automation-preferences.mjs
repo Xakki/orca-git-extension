@@ -33,6 +33,42 @@ const config = {
 const modeValid = (mode) => ['on', 'off', 'inherit'].includes(mode)
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 const inRange = (v, min, max) => Number.isInteger(v) && v >= min && v <= max
+const secondsKey = (key) => key.replace(/Ms$/, 'Seconds')
+const displaySeconds = (ms) => Math.ceil(ms / 100) / 10
+
+function secondsToMs(value, min, max, roundUp = false) {
+  if (!Number.isFinite(value) || value < min / 1000 || value > max / 1000) return null
+  const tenths = Math.round(value * 10)
+  if (value === tenths / 10) return tenths * 100
+  // Orca's native number control cannot enforce a decimal step. Never shorten a timer.
+  return roundUp ? (tenths + (value > tenths / 10 ? 1 : 0)) * 100 : null
+}
+
+function readGlobalTiming(settings, fields) {
+  if (!record(settings)) return null
+  const timing = {}
+  for (const [key, [legacySetting, fallback, min, max]] of Object.entries(fields)) {
+    const setting = secondsKey(legacySetting)
+    const value = Object.hasOwn(settings, setting) ? secondsToMs(settings[setting], min, max, true)
+      : Object.hasOwn(settings, legacySetting) ? settings[legacySetting] : fallback
+    if (!inRange(value, min, max)) return null
+    timing[key] = value
+  }
+  return timing
+}
+
+const accountInboxFields = pollFields('accountInbox')
+export const readAccountInboxTiming = (settings) => readGlobalTiming(settings, accountInboxFields)
+
+function projectTiming(timing) {
+  return timing && Object.fromEntries(Object.entries(timing).map(([key, ms]) => [secondsKey(key), displaySeconds(ms)]))
+}
+
+function projectSettings(values) {
+  if (!values) return null
+  const { global, workspace, enabled, timing } = values
+  return { global: { ...global, timing: projectTiming(global.timing) }, workspace: { ...workspace, timing: projectTiming(workspace.timing) }, enabled, timing: projectTiming(timing) }
+}
 
 export function installAutomationPreferences(orca, handle) {
   const host = orca.host
@@ -65,13 +101,8 @@ export function installAutomationPreferences(orca, handle) {
       if (!record(settings)) return null
       const enabled = Object.hasOwn(settings, flag) ? settings[flag] : false
       if (typeof enabled !== 'boolean') return null
-      const timing = {}
-      for (const [key, [setting, fallback, min, max]] of Object.entries(fields)) {
-        const value = Object.hasOwn(settings, setting) ? settings[setting] : fallback
-        if (!inRange(value, min, max)) return null
-        timing[key] = value
-      }
-      return { enabled, timing }
+      const timing = readGlobalTiming(settings, fields)
+      return timing && { enabled, timing }
     }
     async function read(id) {
       if (busy) return null
@@ -79,7 +110,7 @@ export function installAutomationPreferences(orca, handle) {
       if (busy || !global || !workspace) return null
       return { global, workspace, enabled: workspace.mode === 'inherit' ? global.enabled : workspace.mode === 'on', timing: { ...global.timing, ...workspace.timing } }
     }
-    const fieldInfo = Object.fromEntries(Object.entries(fields).map(([key, [, , min, max, label]]) => [key, { min, max, label }]))
+    const fieldInfo = Object.fromEntries(Object.entries(fields).map(([key, [, , min, max, label]]) => [secondsKey(key), { min: min / 1000, max: max / 1000, label }]))
     async function write(expectedId, edit) {
       if (busy || !host.has('storage.get') || !host.has('storage.set')) return false
       const owner = generation
@@ -87,7 +118,7 @@ export function installAutomationPreferences(orca, handle) {
       let verified = false
       try {
         const id = await currentId()
-        if (!id || (expectedId !== undefined && expectedId !== id)) return false
+        if (!id || expectedId !== id) return false
         const previous = await stored(id)
         if (!previous) return false
         const next = parse(await edit(previous))
@@ -105,7 +136,31 @@ export function installAutomationPreferences(orca, handle) {
         }
       }
     }
-    scopes.set(process, { title, fieldInfo, read, defaults, write, busy: () => busy, onWrite(before, after) { beforeWrite = before; afterWrite = after } })
+    function save(id, values) {
+      return write(id, async (previous) => {
+        if (!record(values)) return null
+        if (process === 'branch' && values.pinGlobalTiming === true && Object.keys(values).length === 1) {
+          const global = await defaults()
+          return global && { ...previous, timing: global.timing }
+        }
+        if (Object.keys(values).some((key) => key !== 'mode' && key !== 'timing')) return null
+        if (values.timing === null) return { mode: values.mode, timing: null }
+        if (!record(values.timing)) return null
+        const timing = {}
+        for (const [key, seconds] of Object.entries(values.timing)) {
+          if (!Object.hasOwn(fieldInfo, key)) return null
+          const msKey = key.replace(/Seconds$/, 'Ms')
+          const [, , min, max] = fields[msKey]
+          const ms = secondsToMs(seconds, min, max)
+          if (ms === null) return null
+          const oldMs = previous.timing?.[msKey]
+          // A mode-only edit must not rewrite a legacy override shown at lower precision.
+          timing[msKey] = seconds === displaySeconds(oldMs) ? oldMs : ms
+        }
+        return { mode: values.mode, timing }
+      })
+    }
+    scopes.set(process, { title, fieldInfo, read, save, busy: () => busy, onWrite(before, after) { beforeWrite = before; afterWrite = after } })
   }
 
   handle('automation.settings.read', async () => {
@@ -114,14 +169,14 @@ export function installAutomationPreferences(orca, handle) {
     const id = policyWorkspaceId(native)
     if (!id) return null
     const processes = await Promise.all([...scopes].map(async ([process, scope]) => ({
-      process, title: scope.title, fields: scope.fieldInfo, values: await scope.read(id)
+      process, title: scope.title, fields: scope.fieldInfo, values: projectSettings(await scope.read(id))
     })))
     if (await currentId() !== id || generation !== owner) return null
     return { id, label: typeof native.displayName === 'string' ? native.displayName : '', processes }
   })
   handle('automation.settings.save', ({ id, process, values } = {}) => {
     if (typeof id !== 'string' || typeof process !== 'string') return false
-    return scopes.get(process)?.write(id, () => values) ?? false
+    return scopes.get(process)?.save(id, values) ?? false
   })
   return {
     scope: (name) => scopes.get(name),

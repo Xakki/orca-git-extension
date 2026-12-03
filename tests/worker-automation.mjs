@@ -104,6 +104,7 @@ async function start(t, { settings = {}, context = contextFor(local), storage = 
         }
       }
     })
+    state.commandIds = [...commands.keys()].sort()
     state.command = (name, args) => commands.get(name)(args)
     state.panel = (name, args) => panels.get(name)(args)
     state.focusChanged = async (next = state.context) => {
@@ -128,18 +129,15 @@ async function start(t, { settings = {}, context = contextFor(local), storage = 
   return state
 }
 
-const on = 'branchStatusWorkspaceOn'
-const off = 'branchStatusWorkspaceOff'
-const inherit = 'branchStatusWorkspaceInherit'
-const saved = 'Saved branch status settings for the focused workspace'
+const savePolicy = (state, process, mode, timing = null, id = state.context?.workspaceId) =>
+  state.panel('automation.settings.save', { id, process, values: { mode, timing } })
+const setPolicy = async (state, process, mode, id) => assert.equal(await savePolicy(state, process, mode, null, id), true)
 const assertNoDiscovery = (state) => {
   assert.ok(!state.calls.includes('workspace.list'))
   assert.deepEqual(state.launches, [])
 }
 
 const returnInput = { repo, panel: 'offline-panel' }
-const returnOn = 'panelReturnWorkspaceOn'
-const returnOff = 'panelReturnWorkspaceOff'
 const linuxOnly = { skip: process.platform !== 'linux' ? 'descriptor-anchored HEAD snapshots require Linux' : false }
 
 test('explicit workspace discovery crosses outer repositories but not hidden paths, symlinks or the depth bound', linuxOnly, async (t) => {
@@ -190,21 +188,45 @@ test('explicit workspace discovery crosses outer repositories but not hidden pat
   assert.deepEqual(state.fetches, [])
 })
 
-test('scoped workspace discovery refuses unresolved, remote, ambiguous and truncated catalog scopes', linuxOnly, async (t) => {
+test('scoped workspace discovery refuses unresolved, ambiguous and truncated catalog scopes', linuxOnly, async (t) => {
   const state = await start(t, { context: { displayName: 'not an ID', branch: '', terminals: [] } })
-  assert.match((await state.panel('workspace.repos.scan', {})).error, /stable identity/)
+  const unidentified = await state.panel('workspace.repos.scan', {})
+  assert.match(unidentified.error, /stable identity/)
+  assert.equal(unidentified.reason, 'workspace-unidentified')
   assertNoDiscovery(state)
   const folder = { ...local, id: 'folder:fixture-rejected', kind: 'folder' }
   await state.focusChanged(contextFor(folder))
-  state.workspaces = [{ ...folder, hostId: 'ssh:metadata-only' }]
-  assert.match((await state.panel('workspace.repos.scan', {})).error, /one focused local/)
   state.workspaces = [folder, folder]
-  assert.match((await state.panel('workspace.repos.scan', {})).error, /one focused local/)
+  const ambiguous = await state.panel('workspace.repos.scan', {})
+  assert.match(ambiguous.error, /one focused local/)
+  assert.equal(ambiguous.reason, undefined)
   state.workspaces = [folder]
   state.catalogTruncated = true
   assert.match((await state.panel('workspace.repos.scan', {})).error, /complete workspace catalog/)
   assert.deepEqual(state.launches, [])
   assert.deepEqual(state.fetches, [])
+})
+
+test('SSH workspace manual chooser diagnoses SSH without scanning its twin local path or using transport', linuxOnly, async (t) => {
+  const folder = { ...local, id: 'folder:fixture-local', kind: 'folder', branch: null }
+  const sshFolder = { ...folder, id: 'folder:fixture-ssh', hostId: 'ssh:metadata-only' }
+  const state = await start(t, { context: { ...contextFor(folder), branch: '' } })
+  state.workspaces = [folder, sshFolder]
+  assertNoDiscovery(state)
+  const localResponse = await state.panel('workspace.repos.scan', {})
+  assert.deepEqual(localResponse.repos, ['.'])
+  assert.equal((await state.panel('workspace.repos.select', { ticket: localResponse.ticket, relative: '.' })).repo, repo)
+
+  const from = state.calls.length
+  await state.focusChanged({ ...contextFor(sshFolder), branch: '' })
+  assert.ok(!state.calls.slice(from).includes('workspace.list'))
+  const response = await state.panel('workspace.repos.scan', { workspaceId: folder.id })
+  assert.deepEqual(state.calls.slice(from).filter((name) => name === 'workspace.list'), ['workspace.list'])
+  assert.equal(response.ticket, undefined)
+  assert.deepEqual(response.repos, [])
+  assert.deepEqual(state.launches, [])
+  assert.deepEqual(state.fetches, [])
+  assert.equal(response.reason, 'ssh-workspace')
 })
 
 test('panel return denies default OFF, unknown context, mismatched paths, ambiguous IDs and remote records', linuxOnly, async (t) => {
@@ -231,7 +253,7 @@ test('workspace On overrides OFF for a real local HEAD read; delay, dedupe, spac
   const state = await start(t)
   let now = 1000
   t.mock.method(performance, 'now', () => now)
-  assert.match(await state.command(returnOn, { workspaceId: other.id, path: other.path }), /^Saved /)
+  await setPolicy(state, 'returnHead', 'on')
   assert.equal(await state.panel('panelReturn.admit', returnInput), true)
   const from = state.calls.length
   assert.equal(await state.panel('panelReturn.read', { ...returnInput, panel: 'other-panel' }), null)
@@ -253,7 +275,7 @@ test('workspace On overrides OFF for a real local HEAD read; delay, dedupe, spac
   state.returnTimers.shift().callback()
   assert.equal(await second, null)
   state.settings.panelReturnRefreshDefault = true
-  assert.match(await state.command(returnOff), /^Saved /)
+  await setPolicy(state, 'returnHead', 'off')
   assert.equal(await state.panel('panelReturn.read', returnInput), null)
   assert.deepEqual(state.returnTimers, [])
   assert.equal(state.calls.slice(from).filter((call) => call === 'workspace.list').length, 0)
@@ -308,8 +330,8 @@ test('periodic panel metadata uses only admitted Git entries, independently of r
   assert.equal(await arm(), null)
   assert.equal(await tick('bare-ticket'), null)
   assert.deepEqual(opens, [])
-  assert.match(await state.command(returnOff), /^Saved /)
-  assert.match(await state.command('panelStatusWorkspaceOn'), /^Saved /)
+  await setPolicy(state, 'returnHead', 'off')
+  await setPolicy(state, 'panelStatus', 'on')
   assert.deepEqual(await admit(), { admitted: true, metadata: true })
   const armed = await arm()
   opens.length = 0
@@ -325,11 +347,11 @@ test('periodic panel metadata uses only admitted Git entries, independently of r
   assert.ok(opens.some((name) => name.endsWith('/MERGE_HEAD')))
   assert.ok(opens.every((name) => /^\/proc\/self\/fd\/\d+(?:\/(?:HEAD|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|BISECT_LOG|rebase-merge|rebase-apply))?$/.test(name)))
   opens.length = 0
-  assert.match(await state.command('panelStatusWorkspaceOff'), /^Saved /)
+  await setPolicy(state, 'panelStatus', 'off')
   now += 1000
   assert.equal(await tick(armed.ticket), null)
   assert.deepEqual(opens, [])
-  assert.match(await state.command('panelStatusWorkspaceOn'), /^Saved /)
+  await setPolicy(state, 'panelStatus', 'on')
   const newTicket = (await arm()).ticket
   const outsideMarker = path.join(root, 'outside-marker')
   writeFileSync(outsideMarker, 'out of scope\n')
@@ -369,8 +391,8 @@ test('Overview metadata only reads the admitted repository, with independent OFF
   const manual = await refresh()
   assert.equal(manual.automation, undefined)
   assert.equal(manual.branch, 'offline-overview')
-  assert.match(await state.command('panelStatusWorkspaceOff'), /^Saved /)
-  assert.match(await state.command('overviewStatusWorkspaceOn'), /^Saved /)
+  await setPolicy(state, 'panelStatus', 'off')
+  await setPolicy(state, 'overviewStatus', 'on')
   assert.equal(await state.panel('panelStatus.arm', target), null)
   const armed = (await refresh()).automation
   assert.equal(armed.delayMs, 500)
@@ -383,7 +405,7 @@ test('Overview metadata only reads the admitted repository, with independent OFF
   assert.deepEqual(periodic.data.markers, ['REVERT_HEAD'])
   assert.ok(opens.some((name) => name.endsWith('/HEAD')))
   assert.ok(opens.every((name) => name.startsWith('/proc/self/fd/')))
-  await state.command('overviewStatusWorkspaceOff')
+  await setPolicy(state, 'overviewStatus', 'off')
   now += 1000
   opens.length = 0
   assert.equal(await tick(armed.ticket), null)
@@ -436,23 +458,23 @@ test('workspace follow uses a current native edge, independent policy and no rep
   const state = await start(t)
   const c = { ...local, id: 'folder:third-workspace' }
   const followPosts = () => state.posts.filter((post) => post.name === 'workspaceFollow.changed').map((post) => post.value)
-  const policy = (id, mode, delayMs) => state.panel('automation.settings.save', { id, process: 'workspaceFollow', values: { mode, timing: { delayMs } } })
+  const policy = (id, mode, delaySeconds) => savePolicy(state, 'workspaceFollow', mode, { delaySeconds }, id)
   const verify = (payload) => state.panel('workspaceFollow.verify', payload)
   await state.focusChanged(contextFor(local)) // Native subscription replay is not a switch.
   await state.focusChanged(contextFor(other))
   assert.deepEqual(followPosts(), [])
-  assert.equal(await policy(other.id, 'on', 750), true)
+  assert.equal(await policy(other.id, 'on', 0.8), true)
   await state.focusChanged(contextFor(local))
   const [leaving] = followPosts()
-  assert.deepEqual(await verify(leaving), { from: other.id, to: local.id, ticket: leaving.ticket, enabled: false, delay: 750 })
+  assert.deepEqual(await verify(leaving), { from: other.id, to: local.id, ticket: leaving.ticket, enabled: false, delay: 800 })
   assert.equal(await verify({ ...leaving, from: c.id }), null)
   await state.focusChanged({ ...contextFor(local), terminals: [{ id: 'unrelated' }] })
   assert.equal(followPosts().length, 1)
   await state.focusChanged(contextFor(other))
   const [, entering] = followPosts()
   assert.equal(await verify(leaving), null)
-  assert.deepEqual(await verify(entering), { from: local.id, to: other.id, ticket: entering.ticket, enabled: true, delay: 750 })
-  assert.equal(await policy(other.id, 'off', 750), true)
+  assert.deepEqual(await verify(entering), { from: local.id, to: other.id, ticket: entering.ticket, enabled: true, delay: 800 })
+  assert.equal(await policy(other.id, 'off', 0.8), true)
   assert.equal(await verify(entering), null)
   await state.focusChanged(null)
   await state.focusChanged(contextFor(c))
@@ -485,7 +507,7 @@ test('selected GitHub.com inbox binds explicit login and account independently o
   const pr = { html_url: `${origin}/outside/orca/pull/42`, title: 'Outside Orca', state: 'open', pull_request: {}, updated_at: '2020-01-01' }
   let token = 'synthetic-selected-token', user = { login, id: 8 }, now = 1000
   const state = await start(t, {
-    context: null, settings: { accountInboxStartDelayMs: 500, accountInboxIntervalMs: 1000, projectReviewsAutomationDefault: false },
+    context: null, settings: { accountInboxStartDelaySeconds: 0.51, accountInboxStartDelayMs: 500, accountInboxIntervalMs: 1000, projectReviewsAutomationDefault: false },
     fakeProcess(bin, args) {
       assert.equal(bin, 'gh')
       assert.deepEqual(args, ['auth', 'token', '--hostname', 'github.com'])
@@ -522,10 +544,12 @@ test('selected GitHub.com inbox binds explicit login and account independently o
   await confirm(true)
   assert.equal(state.fetches.length, 7)
   const armed = (await refresh()).automation
-  assert.equal(armed.delayMs, 500)
-  assert.deepEqual(await auto(armed.ticket), { delayMs: 500 })
-  now += 500
-  assert.equal((await auto(armed.ticket)).data.items.length, 1)
+  assert.equal(armed.delayMs, 600)
+  assert.deepEqual(await auto(armed.ticket), { delayMs: 600 })
+  now += 600
+  const polled = await auto(armed.ticket)
+  assert.equal(polled.data.items.length, 1)
+  assert.equal(polled.delayMs, 1000)
   assert.deepEqual(state.fetches.slice(7), [account, ...search, ...search])
   const last = state.fetches.length
   token = 'synthetic-different-token'
@@ -720,11 +744,11 @@ test('scoped project Reviews automation arms only ON and stops before HTTP on re
   assert.deepEqual(state.fetches, [])
   assert.equal(await auto('bare-panel-request'), null)
   assert.equal(await state.panel('panelReturn.admit', returnInput), true)
-  assert.match(await state.command('projectReviewsWorkspaceInherit'), /^Saved /)
+  await setPolicy(state, 'reviews', 'inherit')
   assert.equal((await manual()).automation, undefined)
 
   state.settings.panelReturnRefreshDefault = false
-  assert.match(await state.command('projectReviewsWorkspaceOn', { workspaceId: other.id }), /^Saved /)
+  await setPolicy(state, 'reviews', 'on')
   assert.equal(await state.panel('panelReturn.admit', returnInput), true)
   const first = (await manual()).automation
   assert.equal(first.delayMs, 500)
@@ -758,7 +782,7 @@ test('scoped project Reviews automation arms only ON and stops before HTTP on re
   assert.equal(state.fetches.length, 3)
   assert.equal((await manual()).automation, undefined)
 
-  assert.match(await state.command('projectReviewsWorkspaceOn'), /^Saved /)
+  await setPolicy(state, 'reviews', 'on')
   const repinned = (await manual()).automation
   token = 'offline-token-two'
   now += 500
@@ -831,8 +855,8 @@ test('nested HEAD and project Reviews inherit only the selecting native workspac
   const auto = (ticket) => state.panel('reviews.autoRead', { ...selected, ticket })
   const scopeA = await scan()
   assert.equal(await state.panel('panelReturn.admit', { ...selected, scope: scopeA }), false)
-  assert.match(await state.command(returnOn), /^Saved /)
-  assert.match(await state.command('projectReviewsWorkspaceOn'), /^Saved /)
+  await setPolicy(state, 'returnHead', 'on')
+  await setPolicy(state, 'reviews', 'on')
   assert.equal(await state.panel('panelReturn.admit', { ...selected, repo: root, scope: scopeA }), false)
   assert.equal(await state.panel('panelReturn.admit', { ...selected, scope: scopeA }), true)
   assert.deepEqual(await readHead(), { branch: 'nested-fixture' })
@@ -925,14 +949,14 @@ test('scoped CI summary uses only confirmed account and exact commit; credential
   assert.equal(await admit(), false)
   assert.equal(await auto('unknown-ticket'), null)
   assert.equal(seen.length, 0)
-  await state.command('projectReviewsWorkspaceOn')
+  await setPolicy(state, 'reviews', 'on')
   assert.equal(await admit(), true)
   const manual = await refresh()
   assert.equal(manual.automation, undefined)
   assert.equal(manual.state, 'failed')
   assert.deepEqual(seen, [authRoute, statusRoute, checksRoute])
-  await state.command('projectReviewsWorkspaceOff')
-  await state.command('ciSummaryWorkspaceOn')
+  await setPolicy(state, 'reviews', 'off')
+  await setPolicy(state, 'ciSummary', 'on')
   const armed = (await refresh()).automation
   assert.equal(armed.delayMs, 500)
   assert.deepEqual(await auto(armed.ticket), { delayMs: 500 })
@@ -997,9 +1021,9 @@ test('scoped workflow-run list is independent and revokes before HTTP on credent
   assert.equal(await state.panel('panelReturn.admit', target), true)
   assert.equal((await refresh()).automation, undefined)
   assert.deepEqual(state.fetches, urls)
-  await state.command('ciSummaryWorkspaceOff')
-  await state.command('projectReviewsWorkspaceOff')
-  assert.match(await state.command('pipelineListWorkspaceOn'), /^Saved /)
+  await setPolicy(state, 'ciSummary', 'off')
+  await setPolicy(state, 'reviews', 'off')
+  await setPolicy(state, 'pipelines', 'on')
   const armed = (await refresh()).automation
   assert.deepEqual(await auto(armed.ticket), { delayMs: 500 })
   now += 500
@@ -1076,8 +1100,8 @@ test('scoped run details verifies project, SHA and run before jobs; polls indepe
   wrong = false
   assert.equal((await refresh()).automation, undefined)
   assert.deepEqual(state.fetches, [account, base, account, base, jobs])
-  await state.command('pipelineListWorkspaceOff')
-  assert.match(await state.command('pipelineDetailsWorkspaceOn'), /^Saved /)
+  await setPolicy(state, 'pipelines', 'off')
+  await setPolicy(state, 'pipelineDetails', 'on')
   const armed = (await refresh()).automation
   assert.equal(armed.delayMs, 500)
   now += 500
@@ -1132,8 +1156,8 @@ test('Overview PR only polls the admitted selected project with independent ON; 
   assert.deepEqual(state.fetches, [])
   assert.equal((await refresh()).automation, undefined)
   assert.deepEqual(state.fetches, [exact])
-  await state.command('projectReviewsWorkspaceOff')
-  assert.match(await state.command('overviewPrWorkspaceOn'), /^Saved /)
+  await setPolicy(state, 'reviews', 'off')
+  await setPolicy(state, 'overviewPr', 'on')
   const armed = (await refresh()).automation
   assert.deepEqual(await auto(armed.ticket), { delayMs: 500 })
   now += 500
@@ -1176,7 +1200,7 @@ test('Overview CI independently gates exact-SHA summary and rechecks policy befo
     async fakeFetch(url, options) {
       assert.equal(options.method, 'GET')
       assert.equal(options.redirect, 'error')
-      if (url === status && revoke) assert.match(await state.command('overviewCiWorkspaceOff'), /^Saved /)
+      if (url === status && revoke) await setPolicy(state, 'overviewCi', 'off')
       const payload = url === account ? { id: 8 } : url === status ? { sha, state: 'success', total_count: 1 }
         : url === checks ? { total_count: 0, check_runs: [] } : null
       assert.ok(payload, url)
@@ -1196,8 +1220,8 @@ test('Overview CI independently gates exact-SHA summary and rechecks policy befo
   assert.deepEqual(state.fetches, [])
   assert.equal((await refresh()).automation, undefined)
   assert.deepEqual(state.fetches, [account, status, checks])
-  await state.command('ciSummaryWorkspaceOff')
-  assert.match(await state.command('overviewCiWorkspaceOn'), /^Saved /)
+  await setPolicy(state, 'ciSummary', 'off')
+  await setPolicy(state, 'overviewCi', 'on')
   const armed = (await refresh()).automation
   assert.deepEqual(await auto(armed.ticket), { delayMs: 500 })
   now += 500
@@ -1280,6 +1304,7 @@ test('server cache handler reads stored projects, filters hidden projects, and n
 test('explicit Overview still posts the panel intent and resolves workspace context', async (t) => {
   const state = await start(t, { context: null })
   state.workspaces = []
+  assert.deepEqual(state.commandIds, ['checkReviews', 'openGraph', 'openRepos', 'openReviews', 'refreshBranchStatus'])
   assert.equal(await state.command('openRepos'), 'Opened Repos overview')
   assert.deepEqual(state.posts, [{ name: 'ui.show', value: { overview: true } }])
   assert.equal(state.calls.filter((name) => name === 'workspace.list').length, 1)
@@ -1287,25 +1312,30 @@ test('explicit Overview still posts the panel intent and resolves workspace cont
   assert.deepEqual(state.launches, [])
 })
 
-test('manifest declares an OFF default, bounded timings, and focused workspace commands', () => {
+test('manifest declares OFF defaults, bounded timings in seconds, and only manual commands', () => {
   const { contributes, capabilities } = JSON.parse(readFileSync(new URL('../orca-plugin.json', import.meta.url), 'utf8'))
   const settings = new Map(contributes.settings.map((setting) => [setting.key, setting]))
   assert.equal(settings.get('statusBarAutomationDefault')?.default, false)
   assert.equal(settings.has('automationEnabled'), false)
-  for (const [key, min] of [['statusBarIntervalMs', 1000], ['statusBarStartDelayMs', 500]]) {
-    const setting = settings.get(key)
-    assert.equal(setting?.type, 'integer')
-    assert.equal(setting.minimum, min)
-    assert.equal(setting.maximum, 3_600_000)
+  const timers = [...settings.values()].filter((entry) => entry.type === 'number' || entry.type === 'integer')
+  assert.equal(timers.length, 23)
+  for (const timer of timers) {
+    assert.equal(timer.type, 'number')
+    assert.match(timer.key, /Seconds$/)
+    assert.match(timer.title, /\(s\)$/)
+    assert.equal(Object.hasOwn(timer, 'default'), false) // An absent new key allows the legacy value to win.
+    assert.equal(Object.hasOwn(timer, 'step'), false)
+    assert.ok(timer.minimum <= Number(timer.placeholder) && Number(timer.placeholder) <= timer.maximum)
   }
-  assert.ok([on, off, inherit].every((id) => contributes.commands.some((cmd) => cmd.id === id)))
+  assert.deepEqual(timers.filter(({ key }) => key.startsWith('statusBar')).map(({ minimum, maximum, placeholder }) => [minimum, maximum, placeholder]), [[1, 3600, '15.0'], [0.5, 3600, '15.0']])
+  assert.deepEqual(contributes.commands.map(({ id }) => id).sort(), ['checkReviews', 'openGraph', 'openRepos', 'openReviews', 'refreshBranchStatus'])
   assert.ok(capabilities.some((capability) => capability.kind === 'storage:own'))
 })
 
 for (const [label, settings] of [
   ['legacy preview', { automationEnabled: true, statusBarAutomation: true }],
   ['malformed boolean', { statusBarAutomationDefault: 'true' }],
-  ['out-of-bounds delay', { ...enabled, statusBarStartDelayMs: 0 }]
+  ['out-of-bounds seconds take precedence over a valid legacy delay', { ...enabled, statusBarStartDelaySeconds: 0.49, statusBarStartDelayMs: 750 }]
 ]) {
   test(`${label} does not schedule automation or discover repositories`, async (t) => {
     const state = await start(t, { settings })
@@ -1324,10 +1354,11 @@ test('malformed stored policy fails closed even when the global default is ON', 
   assertNoDiscovery(state)
 })
 
-test('workspace On overrides global OFF, survives restart, and never uses caller-supplied scope', async (t) => {
+test('workspace On overrides global OFF, survives restart, and rejects a mismatched native scope', async (t) => {
   const state = await start(t)
   assert.deepEqual(state.delays(), [])
-  assert.equal(await state.command(on, { workspaceId: other.id, path: other.path }), saved)
+  assert.equal(await savePolicy(state, 'branch', 'on', null, other.id), false)
+  await setPolicy(state, 'branch', 'on')
   assert.deepEqual(state.writes, [{ key: keyFor(local.id), value: { mode: 'on', timing: null } }])
   assert.deepEqual(state.delays(), [15_000])
   await state.restart()
@@ -1343,11 +1374,11 @@ test('workspace On overrides global OFF, survives restart, and never uses caller
 test('workspace Off overrides global ON after restart; Inherit restores the global default', async (t) => {
   const state = await start(t, { settings: enabled })
   assert.deepEqual(state.delays(), [15_000])
-  assert.equal(await state.command(off), saved)
+  await setPolicy(state, 'branch', 'off')
   assert.deepEqual(state.delays(), [])
   await state.restart()
   assert.deepEqual(state.delays(), [])
-  assert.equal(await state.command(inherit), saved)
+  await setPolicy(state, 'branch', 'inherit')
   await state.tick()
   assert.equal(state.shown.at(-1), local.branch)
   assertNoDiscovery(state)
@@ -1364,23 +1395,25 @@ test('Automation preferences use one storage path with partial timing, legacy OF
   assert.deepEqual(first.processes.map((entry) => entry.process), ['branch', 'returnHead', 'panelStatus', 'workspaceFollow', 'reviews', 'overviewPr', 'overviewCi', 'overviewStatus', 'ciSummary', 'pipelines', 'pipelineDetails'])
   assert.equal(row(first, 'reviews').enabled, false)
   assert.equal(state.writes.length, 0)
-  assert.equal(await save('reviews', 'on', { intervalMs: '1234' }), false)
-  assert.equal(await save('returnHead', 'on', { delayMs: 99 }), false)
+  assert.equal(await save('reviews', 'on', { intervalSeconds: '1.2' }), false)
+  assert.equal(await save('returnHead', 'on', { delaySeconds: 0.099 }), false)
+  assert.equal(await save('branch', 'on', { startDelaySeconds: 0.75 }), false)
+  assert.equal(await save('branch', 'on', { startDelayMs: 750 }), false)
   assert.equal(await save('liveLogs', 'on', {}), false)
   assert.equal(state.writes.length, 0)
-  assert.equal(await save('branch', 'on', { startDelayMs: 750 }), true)
-  assert.deepEqual(state.delays(), [750])
-  assert.equal(await save('returnHead', 'on', { spacingMs: 5000 }), true)
-  assert.equal(await save('ciSummary', 'off', { intervalMs: 2300 }), true)
-  assert.equal(await save('reviews', 'off', { intervalMs: 2400 }), true)
+  assert.equal(await save('branch', 'on', { startDelaySeconds: 0.7 }), true)
+  assert.deepEqual(state.delays(), [700])
+  assert.equal(await save('returnHead', 'on', { spacingSeconds: 5 }), true)
+  assert.equal(await save('ciSummary', 'off', { intervalSeconds: 2.3 }), true)
+  assert.equal(await save('reviews', 'off', { intervalSeconds: 2.4 }), true)
   assert.deepEqual(state.storage.get(reviewKey), { mode: 'off', timing: { intervalMs: 2400 } })
-  await state.command('projectReviewsWorkspaceInherit')
+  assert.equal(await save('reviews', 'inherit', { intervalSeconds: 2.4 }), true)
   assert.deepEqual(state.storage.get(reviewKey), { mode: 'inherit', timing: { intervalMs: 2400 } })
   await state.restart()
   const reopened = await read()
-  assert.deepEqual(row(reopened, 'branch').timing, { intervalMs: 15000, startDelayMs: 750 })
-  assert.deepEqual(row(reopened, 'returnHead').timing, { delayMs: 500, spacingMs: 5000 })
-  assert.deepEqual(row(reopened, 'reviews').timing, { startDelayMs: 15000, intervalMs: 2400 })
+  assert.deepEqual(row(reopened, 'branch').timing, { intervalSeconds: 15, startDelaySeconds: 0.7 })
+  assert.deepEqual(row(reopened, 'returnHead').timing, { delaySeconds: 0.5, spacingSeconds: 5 })
+  assert.deepEqual(row(reopened, 'reviews').timing, { startDelaySeconds: 15, intervalSeconds: 2.4 })
   assert.equal(row(reopened, 'reviews').enabled, true)
   assert.equal(row(reopened, 'ciSummary').enabled, false)
   const writes = state.writes.length
@@ -1396,19 +1429,24 @@ test('Automation preferences use one storage path with partial timing, legacy OF
 })
 
 test('workspace timing pins bounded global values and can return to inheritance', async (t) => {
-  const state = await start(t, { settings: { ...enabled, statusBarIntervalMs: 2000, statusBarStartDelayMs: 700 } })
-  assert.deepEqual(state.delays(), [700])
-  assert.equal(await state.command('branchStatusWorkspacePinTiming'), saved)
-  state.settings.statusBarIntervalMs = 3000
-  state.settings.statusBarStartDelayMs = 800
+  const state = await start(t, { settings: { ...enabled, statusBarIntervalMs: 2001, statusBarStartDelayMs: 701 } })
+  assert.deepEqual(state.delays(), [701])
+  assert.equal(await state.panel('automation.settings.save', { id: local.id, process: 'branch', values: { pinGlobalTiming: true } }), true)
+  state.settings.statusBarIntervalSeconds = 3.2
+  state.settings.statusBarStartDelaySeconds = 0.81
   await state.restart()
-  assert.deepEqual(state.delays(), [700])
+  assert.deepEqual(state.delays(), [701])
   await state.tick()
-  assert.deepEqual(state.delays(), [2000])
-  assert.equal(await state.command('branchStatusWorkspaceInheritTiming'), saved)
-  assert.deepEqual(state.delays(), [800])
+  assert.deepEqual(state.delays(), [2001])
+  const { values } = (await state.panel('automation.settings.read', {})).processes[0]
+  assert.deepEqual(values.workspace.timing, { intervalSeconds: 2.1, startDelaySeconds: 0.8 })
+  assert.deepEqual(values.global.timing, { intervalSeconds: 3.2, startDelaySeconds: 0.9 })
+  assert.equal(await savePolicy(state, 'branch', 'on', values.workspace.timing), true)
+  assert.deepEqual(state.storage.get(keyFor(local.id)), { mode: 'on', timing: { intervalMs: 2001, startDelayMs: 701 } })
+  await setPolicy(state, 'branch', 'inherit')
+  assert.deepEqual(state.delays(), [900])
   await state.tick()
-  assert.deepEqual(state.delays(), [3000])
+  assert.deepEqual(state.delays(), [3200])
   assertNoDiscovery(state)
 })
 
@@ -1416,7 +1454,7 @@ test('missing or path-bearing native identity cannot schedule or persist an over
   const state = await start(t, { settings: enabled, context: null })
   for (const context of [null, { branch: 'main', displayName: 'same-name', terminals: [] }, contextFor({ ...local, id: `repo::${repo}` })]) {
     await state.focusChanged(context)
-    assert.match(await state.command(on, { workspaceId: local.id, path: repo }), /No focused Orca workspace/)
+    assert.equal(await savePolicy(state, 'branch', 'on', null, local.id), false)
     assert.deepEqual(state.delays(), [])
   }
   assert.deepEqual(state.writes, [])

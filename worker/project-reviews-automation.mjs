@@ -3,11 +3,11 @@ import { policyWorkspaceId } from './branch-status.mjs'
 
 export function installProjectReviewAutomation(orca, handle, options) {
   return installScopedReadAutomation(orca, handle, {
-    ...options, route: 'reviews', commandPrefix: 'projectReviews', label: 'project PR'
+    ...options, route: 'reviews'
   })
 }
 
-export function installScopedReadAutomation(orca, handle, { attest, readProject, verifyTarget, route, commandPrefix, label, preferences, requireCredential = true, pinTiming = !!verifyTarget }) {
+export function installScopedReadAutomation(orca, handle, { attest, readProject, verifyTarget, route, preferences, requireCredential = true, pinTiming = !!verifyTarget }) {
   let pin = null
   let observedId
   let observedBranch
@@ -24,10 +24,7 @@ export function installScopedReadAutomation(orca, handle, { attest, readProject,
     return value && { enabled: value.enabled, interval: value.timing.intervalMs, delay: value.timing.startDelayMs }
   }
   preferences.onWrite(invalidate)
-  for (const [suffix, mode] of [['On', 'on'], ['Off', 'off'], ['Inherit', 'inherit']]) {
-    orca.commands.register(`${commandPrefix}Workspace${suffix}`, async () => await preferences.write(undefined, (previous) => ({ ...previous, mode }))
-      ? `Saved ${label} automation policy for the focused workspace` : `${label} automation policy could not be verified`)
-  }
+
   const matches = (current, input) => current && input?.panel === current.panel && input?.ticket === current.ticket && input?.repo === current.repo
   const eligible = async (current) => {
     if (pin !== current || !current.binding.current() || !(await current.binding.verify())) return null

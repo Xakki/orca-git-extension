@@ -82,20 +82,22 @@
         "default": false
       },
       {
-        "key": "statusBarIntervalMs",
-        "title": "Git branch status interval (ms)",
-        "type": "integer",
-        "minimum": 1000,
-        "maximum": 3600000,
-        "default": 15000
+        "key": "statusBarIntervalSeconds",
+        "title": "Git branch status interval (s)",
+        "type": "number",
+        "minimum": 1,
+        "maximum": 3600,
+        "placeholder": "15.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 15.0 s."
       },
       {
-        "key": "statusBarStartDelayMs",
-        "title": "Git branch status start delay (ms)",
-        "type": "integer",
-        "minimum": 500,
-        "maximum": 3600000,
-        "default": 15000
+        "key": "statusBarStartDelaySeconds",
+        "title": "Git branch status start delay (s)",
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 3600,
+        "placeholder": "15.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 15.0 s."
       },
       {
         "key": "panelReturnRefreshDefault",
@@ -105,20 +107,22 @@
         "default": false
       },
       {
-        "key": "panelReturnDelayMs",
-        "title": "Panel return delay (ms)",
-        "type": "integer",
-        "minimum": 100,
-        "maximum": 5000,
-        "default": 500
+        "key": "panelReturnDelaySeconds",
+        "title": "Panel return delay (s)",
+        "type": "number",
+        "minimum": 0.1,
+        "maximum": 5,
+        "placeholder": "0.5",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 0.5 s."
       },
       {
-        "key": "panelReturnSpacingMs",
-        "title": "Minimum spacing between panel return reads (ms)",
-        "type": "integer",
-        "minimum": 1000,
-        "maximum": 3600000,
-        "default": 15000
+        "key": "panelReturnSpacingSeconds",
+        "title": "Minimum spacing between panel return reads (s)",
+        "type": "number",
+        "minimum": 1,
+        "maximum": 3600,
+        "placeholder": "15.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 15.0 s."
       },
       {
         "key": "projectReviewsAutomationDefault",
@@ -128,20 +132,22 @@
         "default": false
       },
       {
-        "key": "projectReviewsAutomationIntervalMs",
-        "title": "Active project PR refresh interval (ms)",
-        "type": "integer",
-        "minimum": 1000,
-        "maximum": 3600000,
-        "default": 180000
+        "key": "projectReviewsAutomationIntervalSeconds",
+        "title": "Active project PR refresh interval (s)",
+        "type": "number",
+        "minimum": 1,
+        "maximum": 3600,
+        "placeholder": "180.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 180.0 s."
       },
       {
-        "key": "projectReviewsAutomationStartDelayMs",
-        "title": "Active project PR refresh start delay (ms)",
-        "type": "integer",
-        "minimum": 500,
-        "maximum": 60000,
-        "default": 15000
+        "key": "projectReviewsAutomationStartDelaySeconds",
+        "title": "Active project PR refresh start delay (s)",
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 60,
+        "placeholder": "15.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 15.0 s."
       },
       {
         "key": "ciSummaryAutomationDefault",
@@ -151,20 +157,22 @@
         "default": false
       },
       {
-        "key": "ciSummaryAutomationIntervalMs",
-        "title": "CI summary refresh interval (ms)",
-        "type": "integer",
-        "minimum": 1000,
-        "maximum": 3600000,
-        "default": 180000
+        "key": "ciSummaryAutomationIntervalSeconds",
+        "title": "CI summary refresh interval (s)",
+        "type": "number",
+        "minimum": 1,
+        "maximum": 3600,
+        "placeholder": "180.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 180.0 s."
       },
       {
-        "key": "ciSummaryAutomationStartDelayMs",
-        "title": "CI summary refresh start delay (ms)",
-        "type": "integer",
-        "minimum": 500,
-        "maximum": 60000,
-        "default": 15000
+        "key": "ciSummaryAutomationStartDelaySeconds",
+        "title": "CI summary refresh start delay (s)",
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 60,
+        "placeholder": "15.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 15.0 s."
       },
       {
         "key": "pipelinesAutomationDefault",
@@ -174,20 +182,22 @@
         "default": false
       },
       {
-        "key": "pipelinesAutomationIntervalMs",
-        "title": "Pipelines list refresh interval (ms)",
-        "type": "integer",
-        "minimum": 1000,
-        "maximum": 3600000,
-        "default": 180000
+        "key": "pipelinesAutomationIntervalSeconds",
+        "title": "Pipelines list refresh interval (s)",
+        "type": "number",
+        "minimum": 1,
+        "maximum": 3600,
+        "placeholder": "180.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 180.0 s."
       },
       {
-        "key": "pipelinesAutomationStartDelayMs",
-        "title": "Pipelines list refresh start delay (ms)",
-        "type": "integer",
-        "minimum": 500,
-        "maximum": 60000,
-        "default": 15000
+        "key": "pipelinesAutomationStartDelaySeconds",
+        "title": "Pipelines list refresh start delay (s)",
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 60,
+        "placeholder": "15.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 15.0 s."
       },
       {
         "key": "pipelineDetailsAutomationDefault",
@@ -197,37 +207,40 @@
         "default": false
       },
       {
-        "key": "pipelineDetailsAutomationIntervalMs",
-        "title": "Pipeline run details refresh interval (ms)",
-        "type": "integer",
-        "minimum": 1000,
-        "maximum": 3600000,
-        "default": 180000
+        "key": "pipelineDetailsAutomationIntervalSeconds",
+        "title": "Pipeline run details refresh interval (s)",
+        "type": "number",
+        "minimum": 1,
+        "maximum": 3600,
+        "placeholder": "180.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 180.0 s."
       },
       {
-        "key": "pipelineDetailsAutomationStartDelayMs",
-        "title": "Pipeline run details refresh start delay (ms)",
-        "type": "integer",
-        "minimum": 500,
-        "maximum": 60000,
-        "default": 15000
+        "key": "pipelineDetailsAutomationStartDelaySeconds",
+        "title": "Pipeline run details refresh start delay (s)",
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 60,
+        "placeholder": "15.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 15.0 s."
       },
       {
-        "key": "accountInboxIntervalMs",
-        "title": "Selected GitHub.com inbox refresh interval (ms)",
-        "description": "Applies only after opt-in and explicit refresh in the selected account inbox. Independent of workspace preferences and notifications.",
-        "type": "integer",
-        "minimum": 1000,
-        "maximum": 3600000,
-        "default": 180000
+        "key": "accountInboxIntervalSeconds",
+        "title": "Selected GitHub.com inbox refresh interval (s)",
+        "description": "Applies only after opt-in and explicit refresh in the selected account inbox. Independent of workspace preferences and notifications. Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 180.0 s.",
+        "type": "number",
+        "minimum": 1,
+        "maximum": 3600,
+        "placeholder": "180.0"
       },
       {
-        "key": "accountInboxStartDelayMs",
-        "title": "Selected GitHub.com inbox start delay (ms)",
-        "type": "integer",
-        "minimum": 500,
-        "maximum": 60000,
-        "default": 15000
+        "key": "accountInboxStartDelaySeconds",
+        "title": "Selected GitHub.com inbox start delay (s)",
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 60,
+        "placeholder": "15.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 15.0 s."
       },
       {
         "key": "overviewPrAutomationDefault",
@@ -237,20 +250,22 @@
         "default": false
       },
       {
-        "key": "overviewPrAutomationIntervalMs",
-        "title": "Overview PR refresh interval (ms)",
-        "type": "integer",
-        "minimum": 1000,
-        "maximum": 3600000,
-        "default": 180000
+        "key": "overviewPrAutomationIntervalSeconds",
+        "title": "Overview PR refresh interval (s)",
+        "type": "number",
+        "minimum": 1,
+        "maximum": 3600,
+        "placeholder": "180.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 180.0 s."
       },
       {
-        "key": "overviewPrAutomationStartDelayMs",
-        "title": "Overview PR refresh start delay (ms)",
-        "type": "integer",
-        "minimum": 500,
-        "maximum": 60000,
-        "default": 15000
+        "key": "overviewPrAutomationStartDelaySeconds",
+        "title": "Overview PR refresh start delay (s)",
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 60,
+        "placeholder": "15.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 15.0 s."
       },
       {
         "key": "overviewCiAutomationDefault",
@@ -260,20 +275,22 @@
         "default": false
       },
       {
-        "key": "overviewCiAutomationIntervalMs",
-        "title": "Overview CI refresh interval (ms)",
-        "type": "integer",
-        "minimum": 1000,
-        "maximum": 3600000,
-        "default": 180000
+        "key": "overviewCiAutomationIntervalSeconds",
+        "title": "Overview CI refresh interval (s)",
+        "type": "number",
+        "minimum": 1,
+        "maximum": 3600,
+        "placeholder": "180.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 180.0 s."
       },
       {
-        "key": "overviewCiAutomationStartDelayMs",
-        "title": "Overview CI refresh start delay (ms)",
-        "type": "integer",
-        "minimum": 500,
-        "maximum": 60000,
-        "default": 15000
+        "key": "overviewCiAutomationStartDelaySeconds",
+        "title": "Overview CI refresh start delay (s)",
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 60,
+        "placeholder": "15.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 15.0 s."
       },
       {
         "key": "workspaceFollowDefault",
@@ -283,12 +300,13 @@
         "default": false
       },
       {
-        "key": "workspaceFollowDelayMs",
-        "title": "Follow workspace event delay (ms)",
-        "type": "integer",
-        "minimum": 100,
-        "maximum": 5000,
-        "default": 500
+        "key": "workspaceFollowDelaySeconds",
+        "title": "Follow workspace event delay (s)",
+        "type": "number",
+        "minimum": 0.1,
+        "maximum": 5,
+        "placeholder": "0.5",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 0.5 s."
       },
       {
         "key": "panelStatusAutomationDefault",
@@ -298,20 +316,22 @@
         "default": false
       },
       {
-        "key": "panelStatusAutomationIntervalMs",
-        "title": "Panel Git metadata refresh interval (ms)",
-        "type": "integer",
-        "minimum": 1000,
-        "maximum": 3600000,
-        "default": 180000
+        "key": "panelStatusAutomationIntervalSeconds",
+        "title": "Panel Git metadata refresh interval (s)",
+        "type": "number",
+        "minimum": 1,
+        "maximum": 3600,
+        "placeholder": "180.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 180.0 s."
       },
       {
-        "key": "panelStatusAutomationStartDelayMs",
-        "title": "Panel Git metadata refresh start delay (ms)",
-        "type": "integer",
-        "minimum": 500,
-        "maximum": 60000,
-        "default": 15000
+        "key": "panelStatusAutomationStartDelaySeconds",
+        "title": "Panel Git metadata refresh start delay (s)",
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 60,
+        "placeholder": "15.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 15.0 s."
       },
       {
         "key": "overviewStatusAutomationDefault",
@@ -321,35 +341,69 @@
         "default": false
       },
       {
-        "key": "overviewStatusAutomationIntervalMs",
-        "title": "Overview Git metadata refresh interval (ms)",
-        "type": "integer",
-        "minimum": 1000,
-        "maximum": 3600000,
-        "default": 180000
+        "key": "overviewStatusAutomationIntervalSeconds",
+        "title": "Overview Git metadata refresh interval (s)",
+        "type": "number",
+        "minimum": 1,
+        "maximum": 3600,
+        "placeholder": "180.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 180.0 s."
       },
       {
-        "key": "overviewStatusAutomationStartDelayMs",
-        "title": "Overview Git metadata start delay (ms)",
-        "type": "integer",
-        "minimum": 500,
-        "maximum": 60000,
-        "default": 15000
+        "key": "overviewStatusAutomationStartDelaySeconds",
+        "title": "Overview Git metadata start delay (s)",
+        "type": "number",
+        "minimum": 0.5,
+        "maximum": 60,
+        "placeholder": "15.0",
+        "description": "Enter seconds to one decimal place. Blank uses the saved legacy value, if any, or 15.0 s."
       },
       {
         "key": "aiAgent",
         "title": "AI agent",
-        "description": "CLI used for AI commit messages and AI conflict resolution. It must be installed and signed in.",
+        "description": "Hermes inline drafts commit messages and PR/MR descriptions, explains local commits and reviews local diffs. Each confirmed action sends its supplied diff/context to the configured endpoint. The terminal choice opens a separate manual session.",
         "type": "string",
         "default": "claude",
         "enum": [
           "claude",
-          "codex"
+          "codex",
+          "hermes",
+          "hermes-inline"
         ],
         "enumLabels": [
           "Claude Code",
-          "Codex"
+          "Codex",
+          "Hermes Agent (terminal only)",
+          "Hermes Agent (inline)"
         ]
+      },
+      {
+        "key": "hermesInlinePython",
+        "title": "Hermes inline: Python executable (Linux)",
+        "description": "Absolute path to the Python executable of the trusted Hermes install. No shell command or arguments.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "hermesInlineSource",
+        "title": "Hermes inline: source directory",
+        "description": "Absolute path to the trusted Hermes source checkout at de1b6ad13e225cd82e42b89d78c2ae05708085b4.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "hermesInlineBaseUrl",
+        "title": "Hermes inline: HTTPS provider base URL",
+        "description": "Explicit OpenAI-compatible HTTPS base URL (for example https://inference.example/v1). No credentials, query, or /chat/completions suffix. The active Hermes profile is not used.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "hermesInlineModel",
+        "title": "Hermes inline: exact model ID",
+        "description": "Model at the configured provider. Inherit ORCA_HERMES_INLINE_TOKEN in the Orca worker environment; never put the token in settings.",
+        "type": "string",
+        "default": ""
       },
       {
         "key": "scanFolders",
@@ -367,134 +421,6 @@
       {
         "id": "refreshBranchStatus",
         "title": "Git: Refresh branch status now"
-      },
-      {
-        "id": "branchStatusWorkspaceOn",
-        "title": "Git: Turn branch status automation on for this workspace"
-      },
-      {
-        "id": "branchStatusWorkspaceOff",
-        "title": "Git: Turn branch status automation off for this workspace"
-      },
-      {
-        "id": "branchStatusWorkspaceInherit",
-        "title": "Git: Inherit the default branch status policy for this workspace"
-      },
-      {
-        "id": "branchStatusWorkspacePinTiming",
-        "title": "Git: Pin current default branch status timing to this workspace"
-      },
-      {
-        "id": "branchStatusWorkspaceInheritTiming",
-        "title": "Git: Inherit the default branch status timing for this workspace"
-      },
-      {
-        "id": "panelReturnWorkspaceOn",
-        "title": "Git: Turn panel return HEAD snapshots on for this workspace"
-      },
-      {
-        "id": "panelReturnWorkspaceOff",
-        "title": "Git: Turn panel return HEAD snapshots off for this workspace"
-      },
-      {
-        "id": "panelReturnWorkspaceInherit",
-        "title": "Git: Inherit the default panel return policy for this workspace"
-      },
-      {
-        "id": "projectReviewsWorkspaceOn",
-        "title": "Git: Turn project PR auto-refresh on for this workspace"
-      },
-      {
-        "id": "projectReviewsWorkspaceOff",
-        "title": "Git: Turn project PR auto-refresh off for this workspace"
-      },
-      {
-        "id": "projectReviewsWorkspaceInherit",
-        "title": "Git: Inherit project PR auto-refresh policy for this workspace"
-      },
-      {
-        "id": "ciSummaryWorkspaceOn",
-        "title": "Git: Turn CI summary auto-refresh on for this workspace"
-      },
-      {
-        "id": "ciSummaryWorkspaceOff",
-        "title": "Git: Turn CI summary auto-refresh off for this workspace"
-      },
-      {
-        "id": "ciSummaryWorkspaceInherit",
-        "title": "Git: Inherit CI summary auto-refresh policy for this workspace"
-      },
-      {
-        "id": "pipelineListWorkspaceOn",
-        "title": "Git: Turn Pipelines list auto-refresh on for this workspace"
-      },
-      {
-        "id": "pipelineListWorkspaceOff",
-        "title": "Git: Turn Pipelines list auto-refresh off for this workspace"
-      },
-      {
-        "id": "pipelineListWorkspaceInherit",
-        "title": "Git: Inherit Pipelines list auto-refresh policy for this workspace"
-      },
-      {
-        "id": "pipelineDetailsWorkspaceOn",
-        "title": "Git: Turn pipeline run details auto-refresh on for this workspace"
-      },
-      {
-        "id": "pipelineDetailsWorkspaceOff",
-        "title": "Git: Turn pipeline run details auto-refresh off for this workspace"
-      },
-      {
-        "id": "pipelineDetailsWorkspaceInherit",
-        "title": "Git: Inherit pipeline run details auto-refresh policy for this workspace"
-      },
-      {
-        "id": "overviewPrWorkspaceOn",
-        "title": "Git: Turn Overview PR auto-refresh on for this workspace"
-      },
-      {
-        "id": "overviewPrWorkspaceOff",
-        "title": "Git: Turn Overview PR auto-refresh off for this workspace"
-      },
-      {
-        "id": "overviewPrWorkspaceInherit",
-        "title": "Git: Inherit Overview PR auto-refresh policy for this workspace"
-      },
-      {
-        "id": "overviewCiWorkspaceOn",
-        "title": "Git: Turn Overview CI auto-refresh on for this workspace"
-      },
-      {
-        "id": "overviewCiWorkspaceOff",
-        "title": "Git: Turn Overview CI auto-refresh off for this workspace"
-      },
-      {
-        "id": "overviewCiWorkspaceInherit",
-        "title": "Git: Inherit Overview CI auto-refresh policy for this workspace"
-      },
-      {
-        "id": "panelStatusWorkspaceOn",
-        "title": "Git: Turn panel Git metadata auto-refresh on for this workspace"
-      },
-      {
-        "id": "panelStatusWorkspaceOff",
-        "title": "Git: Turn panel Git metadata auto-refresh off for this workspace"
-      },
-      {
-        "id": "panelStatusWorkspaceInherit",
-        "title": "Git: Inherit panel Git metadata auto-refresh policy for this workspace"
-      },
-      {
-        "id": "overviewStatusWorkspaceOn",
-        "title": "Git: Turn Overview Git metadata auto-refresh on for this workspace"
-      },
-      {
-        "id": "overviewStatusWorkspaceOff",
-        "title": "Git: Turn Overview Git metadata auto-refresh off for this workspace"
-      },
-      {
-        "id": "overviewStatusWorkspaceInherit",
-        "title": "Git: Inherit Overview Git metadata auto-refresh policy for this workspace"
       },
       {
         "id": "openReviews",

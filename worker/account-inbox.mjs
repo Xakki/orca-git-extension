@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
+import { readAccountInboxTiming } from './automation-preferences.mjs'
 
 const origin = 'https://github.com'
 const key = 'account-inbox.github.v1'
 const loginPattern = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/i
 const validLogin = (login) => typeof login === 'string' && loginPattern.test(login)
 const validPanel = (panel) => typeof panel === 'string' && panel.length > 0 && panel.length <= 128
-const bounded = (n, min, max) => Number.isInteger(n) && n >= min && n <= max
 const sameAccount = (a, b) => !!a && !!b && a.origin === b.origin && a.login === b.login && a.accountId === b.accountId
 const sameScope = (a, b) => sameAccount(a, b) && a.enabled === b.enabled
 const notificationRoles = new Set(['Review requested', 'Assigned'])
@@ -30,9 +30,8 @@ export function installAccountInbox(orca, handle, get) {
   async function timing() {
     if (!host.has('settings.get')) return null
     const { settings } = await host.call('settings.get', {})
-    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return null
-    const { accountInboxIntervalMs: interval = 180000, accountInboxStartDelayMs: delay = 15000 } = settings
-    return bounded(interval, 1000, 3600000) && bounded(delay, 500, 60000) ? { interval, delay } : null
+    const timing = readAccountInboxTiming(settings)
+    return timing && { interval: timing.intervalMs, delay: timing.startDelayMs }
   }
   async function confirmed(login, allowed, accountId) {
     let fingerprint

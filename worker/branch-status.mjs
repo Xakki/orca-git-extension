@@ -77,25 +77,6 @@ export function installBranchStatus(orca, readLocalBranch, preferences) {
     void clearItem()
   }, async () => { await applyContext(await context(), true) })
 
-  function registerOverride(command, edit) {
-    orca.commands.register(command, async () => {
-      try {
-        const id = policyWorkspaceId(await context())
-        if (!id) return 'No focused Orca workspace with a stable identity'
-        if (await preferences.write(id, edit)) return 'Saved branch status settings for the focused workspace'
-      } catch {}
-      return 'Workspace branch status settings could not be verified'
-    })
-  }
-
-  registerOverride('branchStatusWorkspaceOn', (previous) => ({ ...previous, mode: 'on' }))
-  registerOverride('branchStatusWorkspaceOff', (previous) => ({ ...previous, mode: 'off' }))
-  registerOverride('branchStatusWorkspaceInherit', (previous) => ({ ...previous, mode: 'inherit' }))
-  registerOverride('branchStatusWorkspacePinTiming', async (previous) => {
-    const global = await preferences.defaults()
-    return global ? { ...previous, timing: global.timing } : null
-  })
-  registerOverride('branchStatusWorkspaceInheritTiming', (previous) => ({ ...previous, timing: null }))
 
   orca.commands.register('refreshBranchStatus', async () => {
     if (manualBusy) return 'Git branch status refresh already in progress'

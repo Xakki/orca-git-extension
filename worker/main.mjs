@@ -8,6 +8,9 @@ import { installWorkspaceFollow } from './workspace-follow.mjs'
 import { installAccountInbox } from './account-inbox.mjs'
 import { installProjectReviewAutomation, installScopedReadAutomation } from './project-reviews-automation.mjs'
 import { installWorkspaceRepositories } from './workspace-repositories.mjs'
+import { installSshWorkspace } from './ssh-workspace.mjs'
+import { admitHermesInline, hermesInlineConfig, hermesInlineDisclosure, runHermesInline } from './hermes-inline.mjs'
+import { readSshWorkspaceHistory, scanSshWorkspace } from './ssh-workspace-scan.mjs'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import os from 'node:os'
@@ -1190,11 +1193,38 @@ async function openInOrca(file, top, { focus = true, what = 'the file' } = {}) {
 
 const AI = {
   claude: { bin: 'claude', args: ['-p', '--output-format', 'text'], shell: false, name: 'Claude Code' },
-  codex: { bin: 'codex', args: ['exec', '--skip-git-repo-check', '-'], shell: process.platform === 'win32', name: 'Codex' }
+  codex: { bin: 'codex', args: ['exec', '--skip-git-repo-check', '-'], shell: process.platform === 'win32', name: 'Codex' },
+  hermes: { name: 'Hermes Agent', terminalCommand: 'hermes chat' },
+  'hermes-inline': { name: 'Hermes Agent (inline)', hermesInline: true }
 }
 
-async function aiCommitMessage(repo, agent, { instructions = '', scope: want = 'auto' } = {}) {
-  const a = AI[agent] || AI.claude
+function aiAgent(id) {
+  if (typeof id !== 'string' || !Object.hasOwn(AI, id)) throw new GitError('Unknown AI agent; select an agent in Git Control settings')
+  return AI[id]
+}
+
+function inlineAiAgent(id, config) {
+  const agent = aiAgent(id)
+  if (agent.hermesInline) {
+    if (!config) throw new GitError('Hermes inline does not support this action.')
+    return { ...agent, config }
+  }
+  if (!agent.args) throw new GitError('Hermes Agent is terminal-only. In a local Orca workspace, use AI resolve all and enter your request in the terminal.')
+  return agent
+}
+
+async function runInlineAgent(agent, prompt, { cwd, timeout } = {}) {
+  if (agent.hermesInline) return runHermesInline(agent.config, prompt)
+  const r = await runProc(agent.bin, agent.args, { cwd, input: prompt, timeout, shell: agent.shell })
+  if (r.code !== 0) {
+    const why = r.code === -1 ? `${agent.name} CLI (${agent.bin}) was not found on PATH` : r.stderr.trim().split('\n').slice(-3).join('\n')
+    throw new GitError(why || `${agent.name} failed`)
+  }
+  return r.stdout
+}
+
+async function aiCommitMessage(repo, agent, { instructions = '', scope: want = 'auto', config } = {}) {
+  const a = inlineAiAgent(agent, config)
   let diff = want === 'all' ? '' : await git(repo, ['diff', '--cached', '--no-color', '-U2'])
   let scope = 'staged changes'
   if (want === 'staged' && !diff.trim()) throw new GitError('Nothing is staged')
@@ -1213,12 +1243,9 @@ async function aiCommitMessage(repo, agent, { instructions = '', scope: want = '
     recent.trim() ? `\nRecent commits:\n${recent.trim()}` : '',
     `\nDiff:\n${diff.length > 60_000 ? diff.slice(0, 60_000) + '\n… (diff truncated)' : diff}`
   ].join('\n')
-  const r = await runProc(a.bin, a.args, { cwd: repo, input: prompt, timeout: 100_000, shell: a.shell })
-  if (r.code !== 0) {
-    const why = r.code === -1 ? `${a.name} CLI (${a.bin}) was not found on PATH` : r.stderr.trim().split('\n').slice(-3).join('\n')
-    throw new GitError(why || `${a.name} failed`)
-  }
-  return r.stdout
+  const response = await runInlineAgent(a, prompt, { cwd: repo, timeout: 100_000 })
+  if (a.hermesInline) return response
+  return response
     .trim()
     .replace(/^```[a-z]*\n?|```$/g, '')
     .replace(/^(["'])([\s\S]*)\1$/, '$2') // only a matching pair around the whole message
@@ -1227,7 +1254,18 @@ async function aiCommitMessage(repo, agent, { instructions = '', scope: want = '
 
 /** Open a terminal in the repo's Orca workspace running the agent with a conflict-resolution prompt. */
 async function aiResolve(orca, repo, agent) {
-  const a = AI[agent] || AI.claude
+  const a = aiAgent(agent)
+  if (a.hermesInline) throw new GitError('Hermes inline does not resolve conflicts. Select Hermes Agent (terminal only) to open the manual session.')
+  if (a.terminalCommand) {
+    if (isLocator(repo) || currentHost() || !path.isAbsolute(repo)) throw new GitError('Hermes Agent requires a local Orca workspace')
+    if (!orca.host.has('workspace.list')) throw new GitError('This Orca version cannot identify the local workspace')
+    // The enriched workspace list probes SSH repositories; this launch must stay local.
+    const { workspaces } = await orca.host.call('workspace.list', {})
+    const matches = workspaces.filter((w) => (!w.hostId || w.hostId === 'local') && typeof w.path === 'string' && path.isAbsolute(w.path) && norm(w.path) === norm(repo))
+    if (matches.length !== 1 || !matches[0].id) throw new GitError('Hermes Agent requires a unique local Orca workspace for this repository')
+    const { terminalId } = await orca.host.call('terminal.create', { workspaceId: matches[0].id, title: 'AI conflicts (Hermes Agent)', command: a.terminalCommand })
+    return { terminalId, agent: a.name, needsPrompt: true }
+  }
   const ws = (await listWorkspaces(orca)).find((w) => isWorkspaceOf(w, repo))
   if (!ws) throw new GitError('This repository is not an Orca workspace, so a terminal cannot be opened for it')
   const state = await repoState(repo)
@@ -3704,7 +3742,7 @@ async function reviewMaterial(it) {
  * and returns the whole file, merged. Nothing is written here; the panel shows it or saves it.
  */
 async function aiResolveFile(repo, file, agent) {
-  const a = AI[agent] || AI.claude
+  const a = inlineAiAgent(agent)
   const full = await workPath(repo, file)
   const text = await fsx.read(full, 'utf8')
   if (!/^<<<<<<< /m.test(text)) throw new GitError(`${file} has no conflict markers`)
@@ -3773,8 +3811,8 @@ async function commitCheck(repo) {
 }
 
 /** AI explains a commit or a pull/merge request in plain words: what changed, why, what to watch. */
-async function aiExplain(input, agent) {
-  const a = AI[agent] || AI.claude
+async function aiExplain(input, agent, config) {
+  const a = inlineAiAgent(agent, config)
   let title = ''
   let diff = ''
   if (input.item) {
@@ -3796,13 +3834,12 @@ async function aiExplain(input, agent) {
     title ? `\nTitle and description:\n${title}` : '',
     `\nDiff:\n${diff.length > 80_000 ? diff.slice(0, 80_000) + '\n… (truncated)' : diff}`
   ].join('\n')
-  const r = await runProc(a.bin, a.args, { cwd: os.tmpdir(), input: prompt, timeout: 110_000, shell: a.shell })
-  if (r.code !== 0) throw new GitError(r.code === -1 ? `${a.name} CLI (${a.bin}) was not found on PATH` : r.stderr.trim().split('\n').slice(-3).join('\n') || `${a.name} failed`)
-  return { text: r.stdout.trim(), agent: a.name }
+  const text = await runInlineAgent(a, prompt, { cwd: os.tmpdir(), timeout: 110_000 })
+  return { text: a.hermesInline ? text : text.trim(), agent: a.name }
 }
 
 async function aiReview(input, agent) {
-  const a = AI[agent] || AI.claude
+  const a = inlineAiAgent(agent)
   const mat = await reviewMaterial(input)
   if (!mat.diff.trim()) throw new GitError('This request has no changes to review')
   const diff = mat.diff.length > 90_000 ? mat.diff.slice(0, 90_000) + '\n… (diff truncated)' : mat.diff
@@ -3835,13 +3872,43 @@ async function aiReview(input, agent) {
 }
 
 // ---------- AI: review on this machine, before a merge request exists ----------
+const inlineDiffArgs = ['diff', '--no-color', '--no-ext-diff', '--no-textconv']
+const inlineLocalGit = { env: { GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' } }
+
+/** Compare only two explicitly named local branches, never a remote ref or the working tree. */
+async function hermesBranchDiff(repo, source, target, context) {
+  const ref = (name, label) => `refs/heads/${req(name, label).replace(/^refs\/heads\//, '')}`
+  const sourceRef = ref(source, 'source branch')
+  const targetRef = ref(target, 'target branch')
+  const oid = async (branchRef) => {
+    await git(repo, ['check-ref-format', branchRef], inlineLocalGit).catch(() => { throw new GitError('Choose valid local branch names for Hermes inline.') })
+    const value = (await git(repo, ['rev-parse', '--verify', '-q', '--end-of-options', `${branchRef}^{commit}`], { ...inlineLocalGit, okCodes: [0, 1] })).trim()
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value)) throw new GitError('Hermes inline requires both named branches to exist locally.')
+    return value
+  }
+  const head = await oid(sourceRef)
+  const base = await oid(targetRef)
+  const diff = await git(repo, [...inlineDiffArgs, context, `${base}...${head}`, '--'], inlineLocalGit)
+  if (!diff.trim()) throw new GitError('The selected local branches have no changes to send.')
+  return diff
+}
+
 // A branch against the branch it would merge into (what the merge request will show), or the staged
 // changes before a commit. Nothing leaves the machine but the prompt to the AI CLI.
-async function aiReviewLocal(repo, { source, target, staged, instructions } = {}, agent) {
-  const a = AI[agent] || AI.claude
+async function aiReviewLocal(repo, { source, target, staged, instructions } = {}, agent, config) {
+  const a = inlineAiAgent(agent, config)
   let diff
   let what
-  if (staged) {
+  if (a.hermesInline) {
+    if (staged === true) {
+      diff = await git(repo, [...inlineDiffArgs, '--cached', '-U3', '--'], inlineLocalGit)
+      if (!diff.trim()) throw new GitError('Stage the changes you want Hermes to review. Unstaged and untracked files are not sent.')
+      what = 'staged changes about to be committed'
+    } else {
+      diff = await hermesBranchDiff(repo, source, target, '-U3')
+      what = `local branch ${source} compared with ${target}`
+    }
+  } else if (staged) {
     diff = await git(repo, ['diff', '--cached', '--no-color', '-U3'])
     what = 'staged changes about to be committed'
     if (!diff.trim()) {
@@ -3878,6 +3945,7 @@ async function aiReviewLocal(repo, { source, target, staged, instructions } = {}
     if (kept.length + f.length <= MAX) kept += f
     else left.push((f.match(/^diff --git a\/(.+?) b\//) || [])[1] || '?')
   }
+  if (a.hermesInline && !kept.trim()) throw new GitError('The selected diff is too large for Hermes inline. Select a smaller change.')
   const prompt = [
     `You are a careful senior engineer. Review the ${what}, so the author can fix problems before asking teammates to review.`,
     'Write the review as Markdown with exactly these parts:',
@@ -3893,13 +3961,10 @@ async function aiReviewLocal(repo, { source, target, staged, instructions } = {}
     `\nDiff:\n${kept}`
   ].join('\n')
   // tests only: GITX_AI_SCRIPT runs a fake agent (node <script>) instead of the real CLI
-  const fake = process.env.GITX_AI_SCRIPT
-  const r = await runProc(fake ? process.execPath : a.bin, fake ? [fake] : a.args, { cwd: os.tmpdir(), input: prompt, timeout: 170_000, shell: fake ? false : a.shell })
-  if (r.code !== 0) {
-    const why = r.code === -1 ? `${a.name} CLI (${a.bin}) was not found on PATH` : r.stderr.trim().split('\n').slice(-3).join('\n')
-    throw new GitError(why || `${a.name} failed`)
-  }
-  const text = r.stdout.trim().replace(/^```(?:markdown)?\n?|```$/g, '').trim()
+  const fake = !a.hermesInline && process.env.GITX_AI_SCRIPT
+  const runner = fake ? { ...a, bin: process.execPath, args: [fake], shell: false } : a
+  const response = await runInlineAgent(runner, prompt, { cwd: os.tmpdir(), timeout: 170_000 })
+  const text = response.trim().replace(/^```(?:markdown)?\n?|```$/g, '').trim()
   const v = text.match(/^\s*\**verdict:?\**\s*(ready|fix first|ok with notes)/im)?.[1]?.toLowerCase()
   const verdict = v === 'ready' ? 'ready' : v === 'fix first' ? 'fix' : 'notes'
   const review = text.replace(/^\s*\**verdict:?\**.*\n+/i, '').trim()
@@ -3907,16 +3972,21 @@ async function aiReviewLocal(repo, { source, target, staged, instructions } = {}
 }
 
 // ---------- AI: merge request title and description ----------
-async function aiMrDescription(repo, { target, source, instructions }, agent) {
-  const a = AI[agent] || AI.claude
-  const info = await mrInfo(repo, req(target, 'target branch'), source)
-  const remoteTarget = `${info.remote}/${info.target}`
-  const base = (await git(repo, ['rev-parse', '--verify', '-q', `refs/remotes/${remoteTarget}`], { okCodes: [0, 1] })).trim() ? remoteTarget : info.target
-  let diff = await git(repo, ['diff', '--no-color', '-U2', `${base}...${info.sourceRef}`]).catch(() => '')
+async function aiMrDescription(repo, { target, source, instructions }, agent, config) {
+  const a = inlineAiAgent(agent, config)
+  const info = a.hermesInline ? { target, source, commits: [] } : await mrInfo(repo, req(target, 'target branch'), source)
+  let diff
+  if (a.hermesInline) {
+    diff = await hermesBranchDiff(repo, source, target, '-U2')
+  } else {
+    const remoteTarget = `${info.remote}/${info.target}`
+    const base = (await git(repo, ['rev-parse', '--verify', '-q', `refs/remotes/${remoteTarget}`], { okCodes: [0, 1] })).trim() ? remoteTarget : info.target
+    diff = await git(repo, ['diff', '--no-color', '-U2', `${base}...${info.sourceRef}`]).catch(() => '')
+  }
   if (!diff.trim() && !info.commits.length) throw new GitError(`${info.source} has no changes compared with ${info.target}`)
   if (diff.length > 80_000) diff = diff.slice(0, 80_000) + '\n… (diff truncated)'
   const prompt = [
-    `Write the title and description for a ${info.kind === 'github' ? 'GitHub pull request' : info.kind === 'bitbucket' ? 'Bitbucket pull request' : 'GitLab merge request'} from ${info.source} into ${info.target}.`,
+    `Write the title and description for a ${a.hermesInline ? 'proposed pull or merge request' : info.kind === 'github' ? 'GitHub pull request' : info.kind === 'bitbucket' ? 'Bitbucket pull request' : 'GitLab merge request'} from ${info.source} into ${info.target}.`,
     'Output format, exactly:',
     'Line 1: the title, under 72 characters, no prefix like "Title:".',
     'Line 2: empty.',
@@ -3926,9 +3996,8 @@ async function aiMrDescription(repo, { target, source, instructions }, agent) {
     info.commits.length ? `\nCommits:\n${info.commits.map((c) => `- ${c}`).join('\n')}` : '',
     `\nDiff:\n${diff}`
   ].join('\n')
-  const r = await runProc(a.bin, a.args, { cwd: repo, input: prompt, timeout: 110_000, shell: a.shell })
-  if (r.code !== 0) throw new GitError(r.code === -1 ? `${a.name} CLI (${a.bin}) was not found on PATH` : r.stderr.trim().split('\n').slice(-3).join('\n') || `${a.name} failed`)
-  const out = r.stdout.trim().replace(/^```(?:markdown)?\n?|```$/g, '').trim()
+  const response = await runInlineAgent(a, prompt, { cwd: repo, timeout: 110_000 })
+  const out = response.trim().replace(/^```(?:markdown)?\n?|```$/g, '').trim()
   const [first, ...rest] = out.split(/\r?\n/)
   return { title: first.replace(/^(title:\s*|#+\s*)/i, '').trim(), body: rest.join('\n').trim() }
 }
@@ -4905,21 +4974,22 @@ export default function activate(orca) {
   const workspaceFollowChanged = installWorkspaceFollow(orca, handle, automationPreferences.scope('workspaceFollow'))
   const branchWorkspaceChanged = installBranchStatus(orca, readLocalBranch, automationPreferences.scope('branch'))
   const workspaceRepositories = installWorkspaceRepositories(orca, handle)
+  const sshWorkspaceChanged = installSshWorkspace(orca, handle, scanSshWorkspace, readSshWorkspaceHistory)
   const localPanel = installPanelReturnRefresh(orca, handle, {
     mayAdmit: async (id) => (await panelStatus.mayAdmit(id)) || (await projectReviews.mayAdmit(id)) || (await overviewPr.mayAdmit(id)) || (await overviewCi.mayAdmit(id)) || (await overviewStatus.mayAdmit(id)) || (await ciSummary.mayAdmit(id)) || (await pipelineList.mayAdmit(id)) || (await pipelineDetails.mayAdmit(id)), revalidateSelection: workspaceRepositories.revalidateSelection,
     preferences: automationPreferences.scope('returnHead'), mayArmMetadata: (id) => panelStatus.mayAdmit(id)
   })
-  const scopedMetadata = (route, label) => installScopedReadAutomation(orca, handle, {
-    attest: localPanel.attestMetadata, route, preferences: automationPreferences.scope(route), commandPrefix: route,
-    label, requireCredential: false, pinTiming: true,
+  const scopedMetadata = (route) => installScopedReadAutomation(orca, handle, {
+    attest: localPanel.attestMetadata, route, preferences: automationPreferences.scope(route),
+    requireCredential: false, pinTiming: true,
     readProject: async (target, gate) => {
       const snapshot = await target.read(gate.allowed)
       if (!snapshot) throw new GitError('Local Git metadata snapshot unavailable')
       return snapshot
     }
   })
-  const panelStatus = scopedMetadata('panelStatus', 'Panel Git metadata')
-  const overviewStatus = scopedMetadata('overviewStatus', 'Overview Git metadata')
+  const panelStatus = scopedMetadata('panelStatus')
+  const overviewStatus = scopedMetadata('overviewStatus')
   handle('panelStatus.arm', async ({ repo, panel } = {}) => {
     const captured = await panelStatus.capture(repo, panel)
     return panelStatus.arm({ repo, panel, project: captured?.binding, captured })
@@ -4937,25 +5007,25 @@ export default function activate(orca) {
 
   const verifyOverviewRef = async (repo, { ref }) => (await localHeadRef(repo)) === ref
   const overviewPr = installScopedReadAutomation(orca, handle, {
-    attest: localPanel.attest, route: 'overviewPr', preferences: automationPreferences.scope('overviewPr'), commandPrefix: 'overviewPr', label: 'Overview PR',
+    attest: localPanel.attest, route: 'overviewPr', preferences: automationPreferences.scope('overviewPr'),
     verifyTarget: verifyOverviewRef, readProject: async ({ project }, gate) => ({ ...await readProjectPullRequests(project, { gate }), checkedAt: Date.now() })
   })
   const ciSummary = installScopedReadAutomation(orca, handle, {
-    attest: localPanel.attest, route: 'ciSummary', preferences: automationPreferences.scope('ciSummary'), commandPrefix: 'ciSummary', label: 'CI summary',
+    attest: localPanel.attest, route: 'ciSummary', preferences: automationPreferences.scope('ciSummary'),
     verifyTarget: async (repo, { sha }) => (await localHeadOid(repo)) === sha,
     readProject: readGithubCiSummary
   })
   const verifyScopedHead = async (repo, { sha, ref }) => (await localHeadOid(repo)) === sha && (await localHeadRef(repo)) === ref
   const overviewCi = installScopedReadAutomation(orca, handle, {
-    attest: localPanel.attest, route: 'overviewCi', preferences: automationPreferences.scope('overviewCi'), commandPrefix: 'overviewCi', label: 'Overview CI',
+    attest: localPanel.attest, route: 'overviewCi', preferences: automationPreferences.scope('overviewCi'),
     verifyTarget: verifyScopedHead, readProject: readGithubCiSummary
   })
   const pipelineList = installScopedReadAutomation(orca, handle, {
-    attest: localPanel.attest, route: 'pipelineList', preferences: automationPreferences.scope('pipelines'), commandPrefix: 'pipelineList', label: 'Pipelines list',
+    attest: localPanel.attest, route: 'pipelineList', preferences: automationPreferences.scope('pipelines'),
     verifyTarget: verifyScopedHead, readProject: readGithubPipelineList
   })
   const pipelineDetails = installScopedReadAutomation(orca, handle, {
-    attest: localPanel.attest, route: 'pipelineDetails', preferences: automationPreferences.scope('pipelineDetails'), commandPrefix: 'pipelineDetails', label: 'Pipeline run details',
+    attest: localPanel.attest, route: 'pipelineDetails', preferences: automationPreferences.scope('pipelineDetails'),
     verifyTarget: verifyScopedHead, readProject: readGithubPipelineDetails
   })
 
@@ -4976,19 +5046,24 @@ export default function activate(orca) {
     pipelineList.workspaceChanged(payload)
     pipelineDetails.workspaceChanged(payload)
     workspaceRepositories.workspaceChanged(payload)
+    sshWorkspaceChanged(payload)
     void workspaceFollowChanged(payload)
   })
 
-  const agentSetting = async () => {
-    try {
-      return (await orca.host.call('settings.get', {})).settings.aiAgent || 'claude'
-    } catch {
-      return 'claude'
+  const aiSettings = async () => (await orca.host.call('settings.get', {})).settings || {}
+  const agentSetting = async (explicit) => explicit ?? (await aiSettings()).aiAgent ?? 'claude'
+  const localInline = async (input) => {
+    const agent = await agentSetting(input.agent)
+    if (agent !== 'hermes-inline') return { agent }
+    if (input.item || isLocator(input.repo) || currentHost() || typeof input.repo !== 'string' || !path.isAbsolute(input.repo)) {
+      throw new GitError('Hermes inline only supports a local repository and does not read remote reviews or SSH workspaces.')
     }
+    return { agent, config: admitHermesInline(hermesInlineConfig(await aiSettings()), input.inlineConsent) }
   }
-  orca.panels.handle('ai.commitMessage', async ({ repo, agent, instructions, scope } = {}) =>
-    aiCommitMessage(req(repo, 'repo'), AI[agent] ? agent : await agentSetting(), { instructions, scope })
-  )
+  orca.panels.handle('ai.commitMessage', async (input = {}) => {
+    const { agent, config } = await localInline(input)
+    return aiCommitMessage(req(input.repo, 'repo'), agent, { instructions: input.instructions, scope: input.scope, config })
+  })
   // The panel's language, chosen in Git Control itself (the globe at the top right) and kept in the plugin's own storage
   orca.panels.handle('ui.language', async (input) => {
     const lang = input?.lang
@@ -4997,18 +5072,31 @@ export default function activate(orca) {
   })
   orca.panels.handle('ai.settings', async (input) => {
     const agent = input?.agent
-    if (agent && AI[agent]) await orca.host.call('settings.set', { key: 'aiAgent', value: agent }).catch(() => {})
-    const available = {}
-    await Promise.all(
-      Object.entries(AI).map(async ([k, v]) => {
-        const r = await runProc(v.bin, ['--version'], { timeout: 8000, shell: v.shell })
-        available[k] = r.code === 0
-      })
-    )
-    return { agent: await agentSetting(), agents: Object.entries(AI).map(([id, v]) => ({ id, name: v.name, available: available[id] })) }
+    if (agent != null) {
+      aiAgent(agent)
+      await orca.host.call('settings.set', { key: 'aiAgent', value: agent })
+    }
+    const settings = await aiSettings()
+    const selected = settings.aiAgent ?? 'claude'
+    const route = hermesInlineDisclosure(hermesInlineConfig(settings))
+    const agents = await Promise.all(Object.entries(AI).map(async ([id, v]) => {
+      if (v.terminalCommand) return { id, name: v.name, terminalOnly: true }
+      if (v.hermesInline) return { id, name: v.name, hermesInline: true }
+      if (selected === 'hermes-inline') return { id, name: v.name, available: true }
+      const r = await runProc(v.bin, ['--version'], { timeout: 8000, shell: v.shell })
+      return { id, name: v.name, available: r.code === 0 }
+    }))
+    return { agent: selected, agents, inlineRoute: route }
   })
-  orca.panels.handle('ai.explain', async (input = {}) => aiExplain(input, AI[input.agent] ? input.agent : await agentSetting()))
-  orca.panels.handle('ai.resolveFile', async ({ repo, file, agent } = {}) => aiResolveFile(req(repo, 'repo'), req(file, 'file'), AI[agent] ? agent : await agentSetting()))
+  orca.panels.handle('ai.inlineRoute', async () => {
+    const settings = await aiSettings()
+    return { agent: settings.aiAgent ?? 'claude', inlineRoute: hermesInlineDisclosure(hermesInlineConfig(settings)) }
+  })
+  orca.panels.handle('ai.explain', async (input = {}) => {
+    const { agent, config } = await localInline(input)
+    return aiExplain(input, agent, config)
+  })
+  orca.panels.handle('ai.resolveFile', async ({ repo, file, agent } = {}) => aiResolveFile(req(repo, 'repo'), req(file, 'file'), await agentSetting(agent)))
   orca.panels.handle('ai.resolve', async ({ repo } = {}) => aiResolve(orca, req(repo, 'repo'), await agentSetting()))
   orca.panels.handle('repo.ignoreGraphFiles', async ({ repo } = {}) => ignoreGraphFiles(req(repo, 'repo')).then(() => ({ ok: true })))
   orca.panels.handle('mr.info', async ({ repo, target, source } = {}) => mrInfo(req(repo, 'repo'), target || 'HEAD', source))
@@ -5070,8 +5158,11 @@ export default function activate(orca) {
   handle('reviews.projectMoreMerged', async (input = {}) => JSON.parse(JSON.stringify(await projectPullRequests({ repo: input?.repo, page: input?.page, mergedOnly: true }))))
   // Show more under All: the next page of merged ones only
   orca.panels.handle('reviews.moreMerged', ({ repo, page } = {}) => reviewsList(orca, repo, { page, mergedOnly: true }))
-  orca.panels.handle('ai.review', async (input = {}) => aiReview(input, AI[input.agent] ? input.agent : await agentSetting()))
-  orca.panels.handle('ai.reviewLocal', async (input = {}) => aiReviewLocal(req(input.repo, 'repo'), input, AI[input.agent] ? input.agent : await agentSetting()))
+  orca.panels.handle('ai.review', async (input = {}) => aiReview(input, await agentSetting(input.agent)))
+  orca.panels.handle('ai.reviewLocal', async (input = {}) => {
+    const { agent, config } = await localInline(input)
+    return aiReviewLocal(req(input.repo, 'repo'), input, agent, config)
+  })
   orca.panels.handle('reviews.act', (input = {}) => reviewAct(input))
   orca.panels.handle('reviews.detail', (input = {}) => reviewDetail(input))
   orca.panels.handle('reviews.queue', ({ items = [], approve = true } = {}) => queueMerges(items, { approve }))
@@ -5081,7 +5172,10 @@ export default function activate(orca) {
     setupCommand(step, host) // validates before looking up workspaces
     return runSetup(orca, (await listWorkspaces(orca)).find((w) => !w.host), step, host, 'Review inbox setup')
   })
-  orca.panels.handle('ai.mrDescription', async (input = {}) => aiMrDescription(req(input.repo, 'repo'), input, AI[input.agent] ? input.agent : await agentSetting()))
+  orca.panels.handle('ai.mrDescription', async (input = {}) => {
+    const { agent, config } = await localInline(input)
+    return aiMrDescription(req(input.repo, 'repo'), input, agent, config)
+  })
   orca.panels.handle('reviews.diff', async (input = {}) => {
     const m = await reviewMaterial(input)
     return { diff: m.diff.length > 1_500_000 ? m.diff.slice(0, 1_500_000) : m.diff, title: m.title }

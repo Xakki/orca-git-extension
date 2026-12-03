@@ -218,10 +218,6 @@ export function installPanelReturnRefresh(orca, handle, { mayAdmit, mayArmMetada
     }
   })
 
-  for (const [command, mode] of [['panelReturnWorkspaceOn', 'on'], ['panelReturnWorkspaceOff', 'off'], ['panelReturnWorkspaceInherit', 'inherit']]) {
-    orca.commands.register(command, async () => await preferences.write(undefined, (previous) => ({ ...previous, mode }))
-      ? 'Saved panel return policy for the focused workspace' : 'Panel return policy could not be verified')
-  }
   return {
     workspaceChanged(payload) {
       const id = policyWorkspaceId(payload?.context)

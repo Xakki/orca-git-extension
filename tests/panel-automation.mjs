@@ -10,7 +10,7 @@ const definitions = names.map((name) => {
   const code = source.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^}`, 'm'))?.[0]
   assert.ok(code, `missing panel function ${name}`)
   return code
-}).concat(source.match(/^function stopCiSummary\([^]*?^}/m)[0]).join('\n')
+}).concat(source.match(/^function stopCiSummary\([^]*?^}/m)[0], source.match(/^function openServers\([^]*?^}/m)[0], source.match(/^async function openSshWorkspace\([^]*?^}/m)[0]).join('\n')
 
 function fixture({ inTab = false, documentRepo = null } = {}) {
   const requests = [], timers = [], errors = []
@@ -58,11 +58,11 @@ function fixture({ inTab = false, documentRepo = null } = {}) {
     ${source.match(/^  function refreshMrButton\([^]*?^  }/m)?.[0] || ''}
     ${source.match(/^async function resolveRepo\([^]*?^}/m)?.[0]?.replace('function resolveRepo(', 'function resolveScopedRepo(') || ''}
     ${source.match(/^const scopedRepoKey = .*$/m)?.[0] || ''};
-    ({ refreshAll, viewReviews, openAccountInbox, viewPipelinesTab, openPipelines, openScopedPipelineDetails, viewRepos, loadCi, openAutomationSettings, mountPanel, installGraphPresence, loadServerRepos, repoMenu, installWorkspaceFollow, installPanelReturn, armPanelReturn, head: () => panelReturnHead, metadata: () => panelMetadataSnapshot, refreshMrButton, moreMergedFooter, chooseWorkspaceRepository, resolveScopedRepo, scopedRepoKey })
+    ({ refreshAll, viewReviews, openAccountInbox, viewPipelinesTab, openPipelines, openScopedPipelineDetails, viewRepos, loadCi, openAutomationSettings, mountPanel, installGraphPresence, loadServerRepos, repoMenu, installWorkspaceFollow, installPanelReturn, armPanelReturn, head: () => panelReturnHead, metadata: () => panelMetadataSnapshot, refreshMrButton, moreMergedFooter, chooseWorkspaceRepository, openSshWorkspace, resolveScopedRepo, scopedRepoKey })
   `, {
     state, IN_TAB: inTab, hasOrca: true, working: new Set(), NET_OPS: new Set(), rovState, h, Event, t: (str) => str, icon: () => h('svg'),
-    setRepo: (repo, scope = null) => { state.repo = repo; state.workspaceRepoScope = scope }, TABS: [['reviews']], viewMem: { set() {} }, renderFolderBar() {}, renderManualStart() {}, renderServers() {}, applyUi() {},
-    openSheet: (_title, body) => state.sheets.push({ el: h('section'), body }), closeSheet: () => { state.sheets.pop() }, placeSheet() {},
+    setRepo: (repo, scope = null) => { state.repo = repo; state.workspaceRepoScope = scope }, TABS: [['reviews']], viewMem: { set() {} }, renderFolderBar() {}, renderManualStart() {}, renderServers() {}, addServer() {}, applyUi() {},
+    openSheet: (title, body, actions) => state.sheets.push({ el: h('section'), title, body, actions }), closeSheet: () => { state.sheets.pop() }, placeSheet() {},
     renderTabs() {}, renderHeader() { modal.headers++ }, renderAll() {}, renderView() {}, resolveRepo() {}, isShown: () => modal.shown,
     clear: (node) => (node.children.length = 0, node), append: (node, kids) => node.append(kids),
     openLink() {}, confirmBox: async () => true, applyQueue() {}, ago: () => '',
@@ -86,6 +86,7 @@ function fixture({ inTab = false, documentRepo = null } = {}) {
       if (name === 'repo.resolve') return { workspaces: [{ path: '/offline/fixture' }] }
       if (name === 'workspace.repos.scan') return modal.workspaceListing
       if (name === 'workspace.repos.select') return modal.selectWorkspaceRepo(input)
+      if (name.startsWith('sshWorkspace.')) return modal.sshWorkspace(name, input)
       if (name === 'servers.cached' || name === 'servers.repos') return { servers: [{ scanning: modal.scanning }], repos: [] }
       if (name === 'accountInbox.settings') return modal.accountSettings
       if (name === 'accountInbox.confirm') return modal.confirmAccount(input)
@@ -134,26 +135,31 @@ function fixture({ inTab = false, documentRepo = null } = {}) {
 
 test('Automation displays the native target and submits only the edited workspace timing field', async () => {
   const f = fixture()
-  const fields = { intervalMs: { label: 'Interval', min: 1000, max: 3600000 }, startDelayMs: { label: 'Start delay', min: 500, max: 60000 } }
-  const timing = { intervalMs: 180000, startDelayMs: 15000 }
+  const fields = { intervalSeconds: { label: 'Interval', min: 1, max: 3600 }, startDelaySeconds: { label: 'Start delay', min: 0.5, max: 60 } }
+  const timing = { intervalSeconds: 180, startDelaySeconds: 15 }
   const values = { global: { enabled: false, timing }, workspace: { mode: 'inherit', timing: null }, enabled: false, timing }
   f.modal.automationSettings = { id: 'folder:actual', label: 'Same name', processes: [{ process: 'reviews', title: 'Project pull requests', fields, values }] }
   await f.openAutomationSettings()
   assert.deepEqual(f.requests, [['automation.settings.read', null]])
   const body = f.state.sheets.at(-1).body
   assert.ok(f.find(body, (node) => node.children?.includes('folder:actual')))
-  const interval = f.find(body, (node) => node.tag === 'input' && node.props.min === 1000)
-  const delay = f.find(body, (node) => node.tag === 'input' && node.props.min === 500)
+  const interval = f.find(body, (node) => node.tag === 'input' && node.props.min === 1)
+  const delay = f.find(body, (node) => node.tag === 'input' && node.props.min === 0.5)
   assert.equal(delay.value, '')
-  interval.value = '999'
+  assert.equal(interval.props.step, 0.1)
+  assert.ok(f.find(body, (node) => node.children?.some((child) => typeof child === 'string' && child.includes('180.0 s'))))
+  interval.value = '2.45'
+  await f.click(body, f.labeled('Save'))
+  assert.equal(f.requests.length, 1)
+  interval.value = '0.9'
   await f.click(body, f.labeled('Save'))
   assert.equal(f.requests.length, 1)
   f.find(body, (node) => node.tag === 'select').value = 'on'
-  interval.value = '2400'
+  interval.value = '2.4'
   f.modal.saveAutomation = (input) => {
-    assert.deepEqual(JSON.parse(JSON.stringify(input)), { id: 'folder:actual', process: 'reviews', values: { mode: 'on', timing: { intervalMs: 2400 } } })
+    assert.deepEqual(JSON.parse(JSON.stringify(input)), { id: 'folder:actual', process: 'reviews', values: { mode: 'on', timing: { intervalSeconds: 2.4 } } })
     const row = f.modal.automationSettings.processes[0]
-    row.values = { ...values, workspace: { mode: 'on', timing: { intervalMs: 2400 } }, enabled: true, timing: { ...timing, intervalMs: 2400 } }
+    row.values = { ...values, workspace: { mode: 'on', timing: { intervalSeconds: 2.4 } }, enabled: true, timing: { ...timing, intervalSeconds: 2.4 } }
     return true
   }
   await f.click(body, f.labeled('Save'))
@@ -534,6 +540,93 @@ test('manual workspace chooser displays partial results and keeps the selected o
   await f.resolveScopedRepo()
   assert.equal(f.state.repo, null)
   assert.deepEqual(f.requests.map(([op]) => op), ['workspace.repos.scan', 'workspace.repos.select', 'workspace.repos.select', 'panelReturn.admit', 'workspace.repos.select'])
+})
+
+test('SSH workspace manual chooser links to cache-only Servers and leaves Rescan explicit', async () => {
+  const f = fixture()
+  await f.mountPanel()
+  assert.deepEqual(f.requests, [])
+  f.modal.workspaceListing = { error: 'Scoped discovery is local only', reason: 'ssh-workspace', repos: [], partial: false }
+  await f.chooseWorkspaceRepository()
+  const body = f.state.sheets.at(-1).body
+  assert.ok(f.find(body, (node) => node.children?.some((text) => typeof text === 'string' && /SSH workspace/.test(text))))
+  assert.deepEqual(f.requests, [['workspace.repos.scan', null]])
+  await f.click(body, f.labeled('Open Servers'))
+  assert.equal(f.state.sheets.at(-1).title, 'Servers')
+  assert.deepEqual(f.requests, [['workspace.repos.scan', null], ['servers.cached', null]])
+  assert.deepEqual(f.timers, [])
+  assert.equal(f.state.repo, '/offline/fixture')
+  const rescan = f.state.sheets.at(-1).actions.find((button) => button.props.title === 'Look for projects on every server again')
+  await f.click(rescan, (node) => node === rescan)
+  assert.deepEqual(f.requests, [['workspace.repos.scan', null], ['servers.cached', null], ['servers.repos', null]])
+
+  const unidentified = fixture()
+  unidentified.modal.workspaceListing = { error: 'No focused Orca workspace with a stable identity', reason: 'workspace-unidentified', repos: [], partial: false }
+  await unidentified.chooseWorkspaceRepository()
+  const unidentifiedBody = unidentified.state.sheets.at(-1).body
+  assert.ok(unidentified.find(unidentifiedBody, (node) => node.children?.includes('No focused Orca workspace with a stable identity')))
+  await unidentified.click(unidentifiedBody, unidentified.labeled('Open Servers'))
+  assert.deepEqual(unidentified.requests.map(([op]) => op), ['workspace.repos.scan', 'servers.cached'])
+})
+
+test('SSH workspace opens and saves without discovery; scan, selection and read-only history are separate clicks', async () => {
+  const f = fixture()
+  let binding = null
+  f.modal.sshWorkspace = (name, input) => {
+    if (name === 'sshWorkspace.read') return { binding, focusedId: null }
+    if (name === 'sshWorkspace.save') {
+      assert.equal(input.revision, null)
+      assert.equal(input.host, 'server.example.test')
+      assert.equal(input.port, 2222)
+      assert.equal(input.account, 'reader')
+      assert.equal(input.root, '/srv/exact')
+      assert.equal(input.nativeId, null)
+      binding = { ...input, revision: 'saved-binding' }
+      return { binding }
+    }
+    if (name === 'sshWorkspace.scan') {
+      assert.equal(input.revision, binding.revision)
+      assert.deepEqual(Object.keys(input), ['revision'])
+      return { repos: ['nested'], partial: true, ticket: 'discovery-ticket' }
+    }
+    if (name === 'sshWorkspace.select') {
+      assert.equal(input.ticket, 'discovery-ticket')
+      assert.equal(input.relative, 'nested')
+      return { path: '/srv/exact/nested', selectionTicket: 'selection-ticket' }
+    }
+    if (name === 'sshWorkspace.history') {
+      assert.equal(input.revision, 'saved-binding')
+      assert.equal(input.selectionTicket, 'selection-ticket')
+      assert.deepEqual(Object.keys(input), ['revision', 'selectionTicket'])
+      return { branch: 'main', head: 'a'.repeat(40), commits: [{ oid: 'a'.repeat(40), subject: 'offline first-parent commit' }], state: 'complete' }
+    }
+    assert.equal(name, 'sshWorkspace.revoke')
+    binding = null
+    return { binding }
+  }
+  await f.openSshWorkspace()
+  const body = f.state.sheets.at(-1).body
+  const search = f.labeled('Search only this SSH root')
+  assert.equal(f.find(body, search).disabled, true)
+  for (const [placeholder, value] of [['git.example.com', 'server.example.test'], ['git', 'reader'], ['22', '2222'], ['/srv/projects/example', '/srv/exact']]) {
+    f.find(body, (node) => node.tag === 'input' && node.props.placeholder === placeholder).value = value
+  }
+  await f.click(body, f.labeled('Save SSH binding'))
+  assert.deepEqual(f.requests.map(([op]) => op), ['sshWorkspace.read', 'sshWorkspace.save'])
+  assert.equal(f.find(body, search).disabled, false)
+  await f.click(body, search)
+  await f.click(body, f.labeled('nested'))
+  assert.equal(f.state.repo, '/offline/fixture')
+  assert.ok(f.find(body, (node) => node.children?.includes('Selected path (read-only): /srv/exact/nested')))
+  assert.equal(f.requests.at(-1)[0], 'sshWorkspace.select')
+  await f.click(body, f.labeled('Read Git history'))
+  assert.ok(f.find(body, (node) => node.children?.includes('main · aaaaaaaaaaaa')))
+  assert.ok(f.find(body, (node) => node.children?.includes('offline first-parent commit')))
+  assert.equal(f.state.repo, '/offline/fixture')
+  await f.click(body, f.labeled('Revoke SSH binding'))
+  assert.equal(f.find(body, search).disabled, true)
+  assert.deepEqual(f.requests.map(([op]) => op), ['sshWorkspace.read', 'sshWorkspace.save', 'sshWorkspace.scan', 'sshWorkspace.select', 'sshWorkspace.history', 'sshWorkspace.revoke'])
+  assert.deepEqual(f.timers, [])
 })
 
 test('picker and ordinary server reads use cache; only manual rescan can start discovery', async () => {

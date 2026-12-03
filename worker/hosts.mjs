@@ -70,8 +70,9 @@ export const hpath = () => (currentHost() ? path.posix : path)
  * Run a program and collect its output. Never rejects: { code, out (Buffer), err, killedFor, spawnError }.
  * `maxBytes` stops it when stdout grows past that size.
  */
-export function collect(bin, argv, { cwd, env, input, timeout = 30_000, signal, maxBytes = Infinity, what = bin } = {}) {
+export function collect(bin, argv, { cwd, env, input, timeout = 30_000, signal, maxBytes = Infinity, maxErrorBytes = Infinity, killSignal, what = bin } = {}) {
   return new Promise((resolve) => {
+    if (signal?.aborted) return resolve({ code: null, out: Buffer.alloc(0), err: '', killedFor: `${what} was cancelled`, spawnError: null })
     let child
     try {
       // a stand-in written in Node (tests, on any OS: Windows cannot run a #!/bin/sh one) runs with Node
@@ -82,11 +83,12 @@ export function collect(bin, argv, { cwd, env, input, timeout = 30_000, signal, 
     const out = []
     const err = []
     let size = 0
+    let errorSize = 0
     let killedFor = null
     let spawnError = null
     const stop = (why) => {
       killedFor ||= why
-      child.kill()
+      child.kill(killSignal)
     }
     const timer = setTimeout(() => stop(`${what} timed out after ${Math.round(timeout / 1000)} s`), timeout)
     const onAbort = () => stop(`${what} was cancelled`)
@@ -96,7 +98,11 @@ export function collect(bin, argv, { cwd, env, input, timeout = 30_000, signal, 
       if (size > maxBytes) stop(`${what} output too large`)
       else out.push(d)
     })
-    child.stderr.on('data', (d) => err.push(d))
+    child.stderr.on('data', (d) => {
+      errorSize += d.length
+      if (errorSize > maxErrorBytes) stop(`${what} error output too large`)
+      else err.push(d)
+    })
     child.on('error', (e) => (spawnError = e))
     child.on('close', (code) => {
       clearTimeout(timer)
